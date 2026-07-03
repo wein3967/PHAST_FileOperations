@@ -1,0 +1,9 @@
+# PHAST workspace files — large binaries, never commit
+*.PSU
+*.psu
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
