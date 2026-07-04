@@ -11,39 +11,52 @@ from __future__ import annotations
 import sys
 from collections import Counter
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, font as tkfont
 
 from phast import psu
 
-# Top-level classes the user thinks in terms of, mapped to friendly labels.
+# Type-column label for each curated row kind and each raw class below it.
+KIND_LABEL = {"group": "", "study": "Study", "pure": "Pure material",
+              "mixture": "Mixture", "weather": "Weather folder", "params": "Parameters"}
 FRIENDLY = {
-    "Project": "Study/Folder",
-    "Vessel": "Model",
-    "Source": "Model",
-    "WeatherFolder": "Weather folder",
-    "Weather": "Weather",
-    "ModelMaterial": "Material",
-    "component": "Material",
-    "stream": "Mixture",
-    "ParameterSet": "Parameters",
-    "system": "Material database",
+    # Vessel (true model) and Source (discharge object) are shown by their PHAST
+    # class names on purpose, so they fall through to the raw class here.
+    "Weather": "Weather", "ModelMaterial": "Material", "component": "Chemical",
+    "stream": "Stream", "streamType": "Material", "phase": "Phase",
 }
 
 
 class FileColumn(ttk.Frame):
-    """One loaded workspace shown as a lazily-populated tree."""
+    """One loaded workspace shown as a lazily-populated, curated tree.
 
-    def __init__(self, master, ws: psu.Workspace, on_select):
+    Top levels come from psu.outline() (synthetic Studies/Materials/... rows);
+    below those we fall back to the raw containment tree.
+    """
+
+    def __init__(self, master, ws: psu.Workspace, on_select, units):
         super().__init__(master)
         self.ws = ws
         self.on_select = on_select
+        self.units = units
+        self.views: dict[str, psu.View] = {}   # iid -> View, for curated rows
+        self._vc = 0
 
         ttk.Label(self, text=ws.path.split("\\")[-1].split("/")[-1],
                   font=("", 9, "bold")).pack(anchor="w")
         self.tree = ttk.Treeview(self, columns=("cls",), selectmode="extended", height=30)
         self.tree.heading("#0", text="Name")
         self.tree.heading("cls", text="Type")
-        self.tree.column("cls", width=130, anchor="w")
+        self.tree.column("cls", width=180, anchor="e")   # right-align values (incl. %)
+        # green = unfrozen (uses PHAST defaults), red = frozen (saved in file).
+        self.tree.tag_configure("unfrozen", foreground="#0a7d28")
+        self.tree.tag_configure("frozen", foreground="#b00020")
+        # amber = a composition that doesn't sum to ~100% (data-quality check).
+        self.tree.tag_configure("check", foreground="#b26a00")
+        # Field styling: green = left at PHAST default; bold = user-entered value.
+        self.tree.tag_configure("default", foreground="#0a7d28")
+        _bold = tkfont.nametofont("TkDefaultFont").copy()
+        _bold.configure(weight="bold")
+        self.tree.tag_configure("input", font=_bold)
         vsb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -52,35 +65,146 @@ class FileColumn(ttk.Frame):
         self.tree.bind("<<TreeviewOpen>>", self._expand)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
 
-        self._insert(str(ws.root), ws.root)
+        for v in psu.outline(ws):
+            self._insert_view("", v)
 
-    def _label(self, nid: int) -> tuple[str, str]:
-        n = self.ws.nodes[nid]
-        return n.name or "(unnamed)", FRIENDLY.get(n.cls, n.cls)
+    # --- inserting rows ---
+    def _new_iid(self) -> str:
+        self._vc += 1
+        return f"v{self._vc}"
 
-    def _insert(self, iid: str, nid: int):
-        name, cls = self._label(nid)
-        self.tree.insert("", "end", iid=iid, text=name, values=(cls,))
-        self._add_placeholder(iid, nid)
-
-    def _add_placeholder(self, iid: str, nid: int):
-        if self.ws.child_ids(nid):
+    def _placeholder(self, iid: str, has_children: bool):
+        if has_children:
             self.tree.insert(iid, "end", iid=iid + ".__", text="…")
+
+    def _insert_view(self, parent: str, view: psu.View):
+        iid = self._new_iid()
+        self.views[iid] = view
+        type_text = KIND_LABEL.get(view.kind, view.kind)
+        tags = ()
+        if view.frozen is not None:  # a pure material
+            type_text = "Pure — frozen" if view.frozen else "Pure — unfrozen (uses defaults)"
+            tags = ("frozen",) if view.frozen else ("unfrozen",)
+        elif view.kind == "mixture" and view.real_id is not None:
+            type_text = psu.material_rows(self.ws, self.ws.nodes[view.real_id])[0]  # basis
+            tags = ("check",) if "sums to" in type_text else ()
+        self.tree.insert(parent, "end", iid=iid, text=view.label,
+                         values=(type_text,), tags=tags)
+        has = bool(view.children) if view.children is not None \
+            else (view.real_id is not None and bool(self.ws.child_ids(view.real_id)))
+        self._placeholder(iid, has)
+
+    def _insert_real(self, parent: str, nid: int):
+        n = self.ws.nodes[nid]
+        typ = FRIENDLY.get(n.cls, n.cls)
+        if n.cls == "Source":
+            typ = "Source (from vessel)" if psu.is_linked_source(self.ws, n) else "Source (manual)"
+        self.tree.insert(parent, "end", iid=str(nid), text=n.name or "(unnamed)", values=(typ,))
+        self._placeholder(str(nid), bool(self.ws.child_ids(nid)))
+
+    def _insert_weather(self, parent: str, node):
+        for j, fld in enumerate(psu.weather_fields(self.ws, node, self.units)):
+            self.tree.insert(parent, "end", iid=f"{parent}.w{j}", text=fld.label,
+                             values=(fld.value,))
+
+    def _insert_fields(self, parent: str, fields, model_id=None):
+        for j, fld in enumerate(fields):
+            if fld.label == "Material" and model_id is not None:
+                mat = f"MAT{model_id}"
+                tags = ("check",) if "sums to" in fld.value else ()
+                self.tree.insert(parent, "end", iid=mat, text="Material",
+                                 values=(fld.value,), tags=tags)
+                self.tree.insert(mat, "end", iid=mat + ".__", text="…")  # expandable
+            else:
+                self.tree.insert(parent, "end", iid=f"{parent}.{j}", text=fld.label,
+                                 values=(fld.value,), tags=(fld.state,) if fld.state else ())
 
     def _expand(self, _event):
         iid = self.tree.focus()
-        nid = int(iid)
-        # replace placeholder with real children (once)
         kids = self.tree.get_children(iid)
-        if kids == (iid + ".__",):
-            self.tree.delete(kids[0])
-            for cid in self.ws.child_ids(nid):
-                name, cls = self._label(cid)
-                self.tree.insert(iid, "end", iid=str(cid), text=name, values=(cls,))
-                self._add_placeholder(str(cid), cid)
+        if not (kids and kids[0].endswith(".__")):
+            return
+        self.tree.delete(kids[0])
+        # Material node under Input: list its components A-Z with mole %.
+        if iid.startswith("MAT") and iid[3:].isdigit():
+            _, comps = psu.model_material(self.ws, self.ws.nodes[int(iid[3:])])
+            for k, (name, pct) in enumerate(comps):
+                self.tree.insert(iid, "end", iid=f"{iid}.{k}", text=name, values=(pct,))
+            return
+        # Field sections under a model: "IN<id>" = Input, "DG<id>" = Discharge.
+        if iid[:2] in ("IN", "DG") and iid[2:].isdigit():
+            node = self.ws.nodes[int(iid[2:])]
+            fn = psu.model_inputs if iid[:2] == "IN" else psu.model_discharge
+            self._insert_fields(iid, fn(self.ws, node, self.units),
+                                model_id=int(iid[2:]) if iid[:2] == "IN" else None)
+            return
+        view = self.views.get(iid)
+        if view is not None and view.children is not None:
+            for cv in view.children:
+                self._insert_view(iid, cv)
+            return
+        real_id = view.real_id if view is not None else int(iid)
+        node = self.ws.nodes.get(real_id)
+        # A top-level Mixture expands to its composition (like the Material node),
+        # not its raw stream/component/property sub-nodes.
+        if view is not None and view.kind == "mixture":
+            for k, (label, val) in enumerate(psu.material_rows(self.ws, node)[1]):
+                self.tree.insert(iid, "end", iid=f"{iid}.{k}", text=label, values=(val,))
+            return
+        # A Weather node expands to its curated fields, not its WeatherParameters child.
+        if node is not None and node.cls == "Weather":
+            self._insert_weather(iid, node)
+            return
+        # A Vessel/Source expands to Input + Discharge sections, not raw children.
+        if node is not None and node.cls in ("Vessel", "Source"):
+            for pref, label in (("IN", "Input"), ("DG", "Discharge")):
+                sid = f"{pref}{real_id}"
+                self.tree.insert(iid, "end", iid=sid, text=label, values=("",))
+                self.tree.insert(sid, "end", iid=sid + ".__", text="…")
+            return
+        # A Study shows its models A-Z, without the Local Parameters node.
+        if node is not None and node.cls == "Project":
+            for m in psu.study_models(self.ws, real_id):
+                self._insert_real(iid, m.id)
+            return
+        for cid in self.ws.child_ids(real_id):
+            self._insert_real(iid, cid)
+
+    def _walk(self, parent=""):
+        for c in self.tree.get_children(parent):
+            yield c
+            yield from self._walk(c)
+
+    def rerender(self):
+        """Rebuild any already-open Input/Discharge sections (after a units or
+        material-database change). Material nodes collapse and refresh on reopen."""
+        for iid in list(self._walk()):
+            kids = self.tree.get_children(iid)
+            if not (kids and not kids[0].endswith(".__")):   # only expanded sections
+                continue
+            if iid[:2] in ("IN", "DG") and iid[2:].isdigit():
+                self.tree.delete(*kids)
+                node = self.ws.nodes[int(iid[2:])]
+                fn = psu.model_inputs if iid[:2] == "IN" else psu.model_discharge
+                self._insert_fields(iid, fn(self.ws, node, self.units),
+                                    model_id=int(iid[2:]) if iid[:2] == "IN" else None)
+            elif iid.isdigit() and self.ws.nodes.get(int(iid), None) \
+                    and self.ws.nodes[int(iid)].cls == "Weather":
+                self.tree.delete(*kids)
+                self._insert_weather(iid, self.ws.nodes[int(iid)])
+
+    def set_units(self, units):
+        self.units = units
+        self.rerender()
 
     def selected_ids(self) -> list[int]:
-        return [int(i) for i in self.tree.selection() if not i.endswith(".__")]
+        out: list[int] = []
+        for i in self.tree.selection():
+            if i in self.views:
+                out.extend(self.views[i].ids)
+            elif i.isdigit():          # a real node row (field rows "f.." are skipped)
+                out.append(int(i))
+        return out
 
 
 class App(tk.Tk):
@@ -93,6 +217,13 @@ class App(tk.Tk):
         bar = ttk.Frame(self)
         bar.pack(fill="x")
         ttk.Button(bar, text="Open PSU…", command=self.open_file).pack(side="left")
+        ttk.Button(bar, text="Material DB…", command=self.load_matdb).pack(side="left", padx=4)
+        ttk.Label(bar, text="  Units:").pack(side="left")
+        self.units_name = tk.StringVar(value=next(iter(psu.UNIT_SYSTEMS)))
+        combo = ttk.Combobox(bar, textvariable=self.units_name, state="readonly",
+                             values=list(psu.UNIT_SYSTEMS), width=48)
+        combo.pack(side="left", padx=4)
+        combo.bind("<<ComboboxSelected>>", self._on_units)
 
         self.paned = ttk.PanedWindow(self, orient="horizontal")
         self.paned.pack(fill="both", expand=True)
@@ -109,9 +240,23 @@ class App(tk.Tk):
         if p:
             self.load(p)
 
+    def _on_units(self, _event):
+        units = psu.UNIT_SYSTEMS[self.units_name.get()]
+        for col in self.columns:
+            col.set_units(units)
+
+    def load_matdb(self):
+        p = filedialog.askopenfilename(title="Load PHAST material database",
+                                       filetypes=[("PHAST material DB", "*.xpu *.psu *.PSU *.XPU"),
+                                                  ("All", "*.*")])
+        if p:
+            psu.load_material_db(p)          # merges MWs for basis detection
+            for col in self.columns:
+                col.rerender()
+
     def load(self, path: str):
         ws = psu.parse(path)
-        col = FileColumn(self.paned, ws, self.refresh)
+        col = FileColumn(self.paned, ws, self.refresh, psu.UNIT_SYSTEMS[self.units_name.get()])
         self.paned.add(col, weight=1)
         self.columns.append(col)
 

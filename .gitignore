@@ -1,6 +1,9 @@
 # PHAST workspace files — large binaries, never commit
 *.PSU
 *.psu
+# PHAST material database exports (the MW snapshot in phast/mw_table.json is committed instead)
+*.xpu
+*.XPU
 
 # Python
 __pycache__/
