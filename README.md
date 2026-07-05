@@ -64,10 +64,26 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
 - [x] Streaming parser → node index, tree, references (`phast/psu.py`, ~20-30s /
       532 MB, **flat ~10-30 MB peak RAM regardless of file size** — handles >2 GB)
 - [x] Reference **closure** (`subtree ∪ transitive PS refs`) — "pick up hidden references"
-- [x] Read-only GUI (`gui.py`): multi-file columns; curated outline (Studies /
-      Materials → Pures + Mixtures / Global Weathers / Parameters); pures badged
-      frozen (red) / unfrozen (green); models show **Input** + **Discharge** field
-      views; sources labelled from-vessel vs manual; transfer-set preview
+- [x] Cross-file **Compare**: right-click a Vessel/Source or Pure/Mixture row
+      → "Compare across files" → side-by-side window across all loaded files,
+      differing rows red, `— no match` where a file lacks the node. Identity
+      match by name (`find_material` / `find_model`, models prefer the
+      same-named Study). Compare semantics mirror the two views: a Mixture
+      compares on the **true user-entered values** in each file's own basis
+      (the Basis row flags a basis mismatch), with Basis / Frozen / Note rows;
+      a model compare includes its material's composition as **normalized
+      mole %** (`Material · <component>` rows — chemicals combined across the
+      compared files, deduplicated, A-Z, above `Material · Note`), matching
+      what the model uses. Identity only — the deep frozen-property equality
+      engine is still the writer milestone.
+- [x] Read-only GUI (`gui.py`): multi-file columns (multi-select Open dialog;
+      ◀ ▶ reorder, ✕ close per column); curated outline (Studies /
+      Materials → Pures + Mixtures / Global Weathers / Parameters) with **item
+      counts** on Studies (+each study's model count), Pures, Mixtures (+each
+      mixture's component count), Global Weathers, and the model's Material
+      node; pures badged frozen (red) / unfrozen (green); models show
+      **Input** + **Discharge** field views; sources labelled from-vessel vs
+      manual; transfer-set preview
 - [x] **Reader/inspector complete** — all decodings sample-verified by the self-check
 - [ ] **Writer** (merge into existing / transfer to new file) — next milestone,
       fresh session; see [`HANDOFF.md`](HANDOFF.md)
@@ -193,14 +209,27 @@ chemical's properties. "Sharing" is logical (by name/GUID/CAS), not physical.
 
 A model resolves to its material via `ModelMaterial.StreamGuid` → the stream's
 `guidHandle` → its `streamType` (`model_material()`; the GUI shows this as an
-expandable **Material** node under Input, listing components A-Z with %). The
-Material label carries the composition basis, e.g. `005-051 (mass %)`.
+expandable **Material** node under Input, components A-Z in the same Mole %/
+Mass % table with Basis/Calc. labels). The Material label carries the
+composition basis, e.g. `005-051 (mass %)`. Unlike the Mixtures view, this one
+is **normalized** (`normalize=True`): it shows what the model *effectively
+uses* — a summation miss is renormalised to 100 over the entered components
+and the opposite basis converted from that, so both columns are always filled
+("Calc." even on a miss); the `sums to N%` flag stays on the label as the
+audit trail, and the true entered values remain in Materials → Mixtures.
 
 `material_rows(ws, streamType)` builds that composition view — components A-Z with
 %, then the mixture Note — and is shared: the same view drives the **top-level
 Materials → Mixtures** entries (each mixture expands to its composition instead of
 the raw stream/component/property sub-nodes), with the basis in the value column
-and the amber summation-miss flag applied to the mixture row.
+and the amber summation-miss flag applied to the mixture row. The top-level view
+passes `dual=True`: component rows come back as (name, mole %, mass %) triples
+filling dedicated **Mole % / Mass %** tree columns — an embedded table, entered
+basis always filled. The mixture row itself labels the columns: **"Basis"**
+under the entered basis, **"Calc."** under the derived one (blank on a miss). The opposite basis is only derivable when the composition
+is complete: on a summation miss the missing fraction's MW is unknown, so the
+opposite basis of the whole mixture is undefined — flagged (and basis-uncertain)
+mixtures show `-` there and the header flag explains why.
 
 **Composition basis (mole vs mass).** Composition is always stored mole-based as
 `phase.moleAmount` (per-component array on the `total` phase, index-aligned with

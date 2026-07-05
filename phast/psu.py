@@ -289,6 +289,8 @@ class View:
     real_id: int | None = None
     children: list["View"] | None = None
     frozen: bool | None = None      # for pure rows: chemical properties saved to file?
+    count: int | None = None        # item count shown as "label (n)"; label stays pure
+                                    # because it doubles as the compare/match key
 
 
 def frozen_chemicals(ws: "Workspace") -> set[str]:
@@ -344,7 +346,9 @@ def outline(ws: "Workspace") -> list[View]:
                       key=lambda n: n.name.lower())
     if projects:
         out.append(View("Studies", "group", [p.id for p in projects], children=[
-            View(p.name, "study", [p.id], real_id=p.id) for p in projects]))
+            View(p.name, "study", [p.id], real_id=p.id,
+                 count=len(study_models(ws, p.id))) for p in projects],
+            count=len(projects)))
 
     sysn = first("system")
     if sysn is not None:
@@ -355,15 +359,20 @@ def outline(ws: "Workspace") -> list[View]:
         # For a pure, the material name is the chemical name (verified 1:1).
         pure_rows = [View(st.name, "pure", [st.id], real_id=st.id, frozen=st.name in frozen)
                      for st in pures]
-        mix_rows = [View(st.name, "mixture", [st.id], real_id=st.id) for st in mixes]
+        mix_rows = [View(st.name, "mixture", [st.id], real_id=st.id,
+                         count=len(components(ws, st))) for st in mixes]
         out.append(View("Materials", "group", [sysn.id], real_id=sysn.id, children=[
-            View("Pures", "group", [st.id for st in pures], children=pure_rows),
-            View("Mixtures", "group", [st.id for st in mixes], children=mix_rows),
+            View("Pures", "group", [st.id for st in pures], children=pure_rows,
+                 count=len(pures)),
+            View("Mixtures", "group", [st.id for st in mixes], children=mix_rows,
+                 count=len(mixes)),
         ]))
 
     wf = first("WeatherFolder")
     if wf is not None:
-        out.append(View(wf.name or "Global Weathers", "weather", [wf.id], real_id=wf.id))
+        nweather = sum(1 for c in ws.child_ids(wf.id) if ws.nodes[c].cls == "Weather")
+        out.append(View(wf.name or "Global Weathers", "weather", [wf.id], real_id=wf.id,
+                        count=nweather))
 
     ps = next((ws.nodes[c] for c in root_kids if ws.nodes[c].cls == "ParameterSet"), None)
     if ps is not None:
@@ -444,7 +453,15 @@ def mw_lookup(ws: "Workspace") -> dict:
     return {**_bundled_mw(), **_EXTRA_MW, **ws.mw_by_component}
 
 
-def _composition(ws: "Workspace", st: "Node") -> tuple[str, list[tuple[str, str]]]:
+def components(ws: "Workspace", st: "Node") -> list[str]:
+    """Component (chemical) names under a streamType's ComponentFolder."""
+    return [ws.nodes[c].name
+            for cf in ws.child_ids(st.id) if ws.nodes[cf].cls == "ComponentFolder"
+            for c in ws.child_ids(cf) if ws.nodes[c].cls == "component"]
+
+
+def _composition(ws: "Workspace", st: "Node", dual: bool = False,
+                 normalize: bool = False) -> tuple[str, list[tuple[str, str]]]:
     """(basis, [(component, %)] A-Z) for a streamType.
 
     Basis is decided by molecular-weight weighting: whichever of the mole-amount
@@ -457,10 +474,22 @@ def _composition(ws: "Workspace", st: "Node") -> tuple[str, list[tuple[str, str]
     carries a "sums to N%" data-check flag, e.g. "mass %, sums to 99.5%".
     'basis uncertain' when the sum is off and the values don't look hand-entered
     either, or a component's MW is unknown.
+
+    `dual=True` (top-level Mixtures view): rows are (component, mole %, mass %)
+    column triples for a table display, entered basis always filled. The opposite
+    basis is only derivable when the composition is complete: a summation miss
+    means the missing fraction's MW is unknown, so the opposite basis of the
+    *whole* mixture is undefined — flagged/uncertain mixtures show "-" there
+    (the header flag explains).
+
+    `normalize=True` (model Input/Material view — what the model effectively
+    uses): a summation miss is renormalised to 100 over the entered components
+    (the missing fraction deliberately discarded), which makes the opposite
+    basis well-defined again — both columns filled, the "sums to N%" flag kept
+    on the basis label as the audit trail. The true entered values remain in
+    the (non-normalized) Mixtures view. 'basis uncertain' rows are unaffected.
     """
-    comps = [ws.nodes[c].name
-             for cf in ws.child_ids(st.id) if ws.nodes[cf].cls == "ComponentFolder"
-             for c in ws.child_ids(cf) if ws.nodes[c].cls == "component"]
+    comps = components(ws, st)
     stream = _child(ws, st.id, "stream")
     total = next((ws.nodes[p] for p in ws.child_ids(stream.id)
                   if ws.nodes[p].cls == "phase" and ws.nodes[p].name == "total"), None) if stream else None
@@ -470,8 +499,9 @@ def _composition(ws: "Workspace", st: "Node") -> tuple[str, list[tuple[str, str]
         return min(abs(s - 1.0) / 1.0, abs(s - 100.0) / 100.0)
 
     basis, values = "basis uncertain", [None] * len(comps)
+    alt, unit = None, "mole"   # opposite-basis values (when derivable) + which basis `values` is
     if len(comps) == 1:
-        basis, values = "mole %", [100.0]
+        basis, values, alt = "mole %", [100.0], [100.0]
     elif len(moles) == len(comps) and comps:
         mole_sum = sum(moles)
         mws = [mw_lookup(ws).get(c) for c in comps]
@@ -480,20 +510,40 @@ def _composition(ws: "Workspace", st: "Node") -> tuple[str, list[tuple[str, str]
             # basis = whichever sum is nearer normalised (the other is wildly off)
             who, raw, s = (("mole %", moles, mole_sum) if dev(mole_sum) <= dev(sum(masses))
                            else ("mass %", masses, sum(masses)))
+            unit = who.split()[0]
             scale = 100 if abs(s - 1) <= abs(s - 100) else 1   # fraction vs % basis
             if dev(s) <= 0.001:               # sums to 100/1 -> normalise for display
                 basis = who
                 if s:
                     values = [v / s * 100 for v in raw]
+                    other = masses if who == "mole %" else moles
+                    if sum(other):
+                        alt = [v / sum(other) * 100 for v in other]
             elif dev(s) <= 0.5 and sum(_clean(v * scale) for v in raw) * 2 >= len(raw):
-                basis = f"{who}, sums to {s * scale:.4g}%"   # miss -> show the true values
-                values = [v * scale for v in raw]
+                basis = f"{who}, sums to {s * scale:.4g}%"   # a real summation miss
+                if normalize:   # what the model uses: renormalise + convert
+                    values = [v / s * 100 for v in raw]
+                    other = masses if who == "mole %" else moles
+                    if sum(other):
+                        alt = [v / sum(other) * 100 for v in other]
+                else:           # what the user entered: the true values
+                    values = [v * scale for v in raw]
+                    # no alt: the missing fraction's MW is unknown, so the
+                    # opposite basis of the whole mixture is undefined
             elif s:                           # basis uncertain -> normalised best guess
                 values = [v / s * 100 for v in raw]
         elif mole_sum:  # some MW unknown -> can't weigh; show mole %, mark uncertain
             values = [a / mole_sum * 100 for a in moles]
-    rows = sorted(((c, f"{v:.2f}%" if v is not None else "-") for c, v in zip(comps, values)),
-                  key=lambda r: r[0].lower())
+
+    def fmt(v):
+        return f"{v:.2f}%" if v is not None else "-"
+    if dual:   # (component, mole %, mass %) — entered basis filled, opposite when derivable
+        rows = [(c, *((fmt(v), fmt(alt[i] if alt else None)) if unit == "mole"
+                      else (fmt(alt[i] if alt else None), fmt(v))))
+                for i, (c, v) in enumerate(zip(comps, values))]
+    else:
+        rows = [(c, fmt(v)) for c, v in zip(comps, values)]
+    rows.sort(key=lambda r: r[0].lower())
     return (basis, rows)
 
 
@@ -527,20 +577,26 @@ def weather_fields(ws: "Workspace", node: "Node", units=None) -> list[Field]:
     ]
 
 
-def material_rows(ws: "Workspace", st: "Node") -> tuple[str, list[tuple[str, str]]]:
+def material_rows(ws: "Workspace", st: "Node", dual: bool = False,
+                  normalize: bool = False) -> tuple[str, list[tuple]]:
     """(basis, component rows A-Z + trailing Note) for a streamType. Shared by the
-    model's Material node and the top-level Materials/Mixtures list."""
-    basis, rows = _composition(ws, st)
+    model's Material node (dual + normalized) and the top-level Materials/Mixtures
+    list (dual, true entered values). With dual=True component rows are
+    (name, mole %, mass %) triples for a table display; the Note row stays a
+    (label, text) pair in either mode."""
+    basis, rows = _composition(ws, st, dual, normalize)
     return basis, rows + [("Note", _note(ws, st) or "-")]
 
 
-def model_material(ws: "Workspace", node: "Node") -> tuple[str, list[tuple[str, str]]]:
-    """(material label, [(component, %)] A-Z) for a Vessel/Source.
+def model_material(ws: "Workspace", node: "Node") -> tuple[str, list[tuple]]:
+    """(material label, composition rows A-Z + Note) for a Vessel/Source.
 
     Resolved via ModelMaterial.StreamGuid -> the stream's streamType. The label is
     the mixture (or, for a pure, chemical) name plus the detected composition basis,
-    e.g. "005-051 (mass %)". Basis and percentages come from _composition() (MW
-    weighting). Returns ("-", []) if the material can't be resolved.
+    e.g. "005-051 (mass %)". Rows are dual + normalized (name, mole %, mass %)
+    triples — what the model effectively uses (a summation miss is renormalised;
+    the flag stays on the label). Returns ("-", []) if the material can't be
+    resolved.
     """
     if node.cls not in ("Vessel", "Source"):
         return ("-", [])
@@ -548,8 +604,35 @@ def model_material(ws: "Workspace", node: "Node") -> tuple[str, list[tuple[str, 
     st = ws.stream_by_guid.get(mm.attrs.get("StreamGuid")) if mm else None
     if st is None:
         return ("-", [])
-    basis, rows = material_rows(ws, st)
+    basis, rows = material_rows(ws, st, dual=True, normalize=True)
     return (f"{st.name} ({basis})", rows)
+
+
+def study_of(ws: "Workspace", node: "Node") -> str:
+    """Name of the Project (Study) a model sits under, '' if none."""
+    n = node
+    while n is not None and n.cls != "Project":
+        n = ws.nodes.get(n.parent)
+    return n.name if n is not None else ""
+
+
+def find_material(ws: "Workspace", name: str) -> "Node | None":
+    """The streamType with this name (case-insensitive) — cross-file identity
+    match for comparison. Materials link by name/GUID, not pointers, so name is
+    the natural key. Identity, not equality: same-named materials can differ."""
+    low = name.lower()
+    return next((n for n in ws.by_class("streamType") if n.name.lower() == low), None)
+
+
+def find_model(ws: "Workspace", name: str, study: str = "") -> "Node | None":
+    """The Vessel/Source with this name (case-insensitive) — cross-file identity
+    match. Model names can repeat across Studies, so a match inside the
+    same-named Study wins; otherwise the first name match."""
+    low = name.lower()
+    cands = [n for n in ws.by_class("Vessel") + ws.by_class("Source")
+             if n.name.lower() == low]
+    same = [n for n in cands if study_of(ws, n).lower() == study.lower()]
+    return (same or cands or [None])[0]
 
 
 def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
@@ -698,8 +781,10 @@ def read_block(path: str, node: Node) -> list[str]:
 
 
 def _self_check():
-    import sys, time, glob
-    files = sys.argv[1:] or glob.glob("examples/*.PSU")
+    import sys, time, glob, os.path as osp
+    # ground-truth asserts are pinned to this file (node ids, mixture names)
+    big = "examples/MPC Garyville Rev20-DetailedFire.PSU"
+    files = sys.argv[1:] or ([big] if osp.exists(big) else glob.glob("examples/*.PSU"))
     assert files, "no PSU file given and none in examples/"
     path = files[0]
     t = time.time()
@@ -749,6 +834,15 @@ def _self_check():
     assert len(pures.children) + len(mixes.children) == len(ws.by_class("streamType"))
     assert all(is_pure(ws.nodes[v.real_id]) for v in pures.children)
     assert all(not is_pure(ws.nodes[v.real_id]) for v in mixes.children)
+
+    # item counts: groups count their children; studies count models; mixtures components
+    assert studies.count == len(studies.children)
+    assert (pures.count, mixes.count) == (len(pures.children), len(mixes.children))
+    assert all(s.count == len(study_models(ws, s.real_id)) for s in studies.children)
+    assert all(m.count == len(components(ws, ws.nodes[m.real_id])) for m in mixes.children)
+    gw = next(o for o in ol if o.kind == "weather")
+    assert gw.count == sum(1 for n in ws.by_class("Weather")
+                           if n.parent == gw.real_id), gw.count
 
     # single-component "mixtures" must NOT be listed as Pures
     def ncomp(stid):
@@ -828,18 +922,44 @@ def _self_check():
     assert metric["Pressure"].endswith("barg") and metric["Leak Size"] == "50.8 mm"
     print("  unit presets convert (Default metric / FACET imperial)")
 
-    # model -> material: 005-051 is a flagged mass mixture -> shows TRUE values (99.5)
+    # model -> material: normalized dual table (what the model effectively uses);
+    # the 99.5% miss stays flagged on the label but both columns renormalise to 100
     name, allrows = model_material(ws, v)
     assert allrows[-1][0] == "Note"                 # note is the last row
     comps = [c for c in allrows if c[0] != "Note"]
     names = [c[0] for c in comps]
     assert name == "005-051 (mass %, sums to 99.5%)" and metric["Material"] == name
     assert names == sorted(names, key=str.lower) and len(comps) == 6
-    assert abs(sum(float(p.rstrip('%')) for _, p in comps) - 99.5) < 0.01, comps  # true, not normalised
+    assert all(len(r) == 3 for r in comps), comps
+    assert abs(sum(float(r[1].rstrip('%')) for r in comps) - 100) < 0.01, comps
+    assert abs(sum(float(r[2].rstrip('%')) for r in comps) - 100) < 0.01, comps
     # a well-normalised mixture displays normalised to exactly 100
     ok = next(n for n in ws.nodes.values() if n.cls == "streamType" and n.name == "007-012")
     assert abs(sum(float(p.rstrip('%')) for _, p in _composition(ws, ok)[1]) - 100) < 0.01
     print(f"  model material resolves: {name!r} -> {comps}")
+
+    # cross-file identity matching (by name; models prefer the same-named study)
+    assert find_material(ws, "005-051").name == "005-051"
+    assert find_material(ws, "005-051".lower()).name == "005-051"   # case-insensitive
+    assert find_model(ws, v.name, study_of(ws, v)).id == v.id
+    assert study_of(ws, v), "vessel should sit under a Study"
+    print(f"  identity match: {v.name!r} in study {study_of(ws, v)!r}, material by name")
+
+    # dual table: complete mixture -> (name, mole %, mass %) with both columns
+    # summing to 100; summation miss -> entered column only (opposite is
+    # undefined without the missing fraction's MW)
+    drows = _composition(ws, ok, dual=True)[1]
+    assert all(len(r) == 3 for r in drows), drows
+    assert abs(sum(float(r[1].rstrip("%")) for r in drows) - 100) < 0.01, drows
+    assert abs(sum(float(r[2].rstrip("%")) for r in drows) - 100) < 0.01, drows
+    miss = next(n for n in ws.nodes.values() if n.cls == "streamType" and n.name == "005-051")
+    mrows = _composition(ws, miss, dual=True)[1]   # mass-basis miss: mole column empty
+    assert all(r[1] == "-" and r[2].endswith("%") for r in mrows), mrows
+    assert abs(sum(float(r[2].rstrip("%")) for r in mrows) - 99.5) < 0.01, mrows  # TRUE values
+    nrows = _composition(ws, miss, dual=True, normalize=True)[1]  # model view: renormalised
+    assert abs(sum(float(r[1].rstrip("%")) for r in nrows) - 100) < 0.01, nrows
+    assert abs(sum(float(r[2].rstrip("%")) for r in nrows) - 100) < 0.01, nrows
+    print("  dual mole/mass table: true values in Mixtures, renormalised in Input/Material")
 
     # MW-weighted mole/mass detection matches ground truth (bundled mw_table.json)
     truth = {"005-051": "mass %", "063-106": "mass %", "055-039": "mass %",
