@@ -6,15 +6,19 @@ carrying their hidden references along.
 
 `*.PSU` files are git-ignored (they are large; the sample is 532 MB).
 
-> **Status:** the read/inspect side is complete. The merge/create **writer** is
-> the next milestone — see [`HANDOFF.md`](HANDOFF.md) for orientation and the
-> ordered next steps.
+> **Status:** read/inspect, cross-file compare, the material equality engine,
+> New File staging (with conflict duels + drag-and-drop), and the
+> **transfer-to-new-file writer are complete and PHAST-validated** (models
+> transferred from both MPC PSUs ran with results matching their sources).
+> Next: editing staged objects + Excel export, then merge-into-existing-file —
+> see [`HANDOFF.md`](HANDOFF.md).
 
 ## Run
 
 ```
 python phast/psu.py [file.PSU]   # parser self-check + inventory (defaults to examples/)
-python gui.py [file.PSU ...]     # browse workspaces, preview a transfer set
+python check_gui.py              # headless GUI regression (staging, duels, drag-drop, save)
+python gui.py [file.PSU ...]     # browse workspaces, stage + save a New File
 ```
 
 Stdlib only — no dependencies, no install. Python 3.10+.
@@ -83,10 +87,93 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       mixture's component count), Global Weathers, and the model's Material
       node; pures badged frozen (red) / unfrozen (green); models show
       **Input** + **Discharge** field views; sources labelled from-vessel vs
-      manual; transfer-set preview
+      manual; transfer-set preview; hovering any cell **or column heading**
+      whose column truncates its text pops a tooltip with the full value
+      (`CellTip`, attached to every tree incl. the Compare/duel dialogs)
 - [x] **Reader/inspector complete** — all decodings sample-verified by the self-check
-- [ ] **Writer** (merge into existing / transfer to new file) — next milestone,
-      fresh session; see [`HANDOFF.md`](HANDOFF.md)
+- [x] **New File staging** (`gui.py`): toolbar "New File" → a column pinned far
+      right with fixed top-level nodes (Studies / Materials → Pures + Mixtures /
+      Global Weathers / Parameters). Right-click a Study, Vessel/Source, Pure,
+      Mixture, Weather, or Parameters row in any loaded file → "Copy to new
+      file"; the whole **Materials** group and **Global Weathers** folder are
+      also copyable (bulk-stages every child, same per-item dedup/conflict
+      handling). Copyable rows can also be **dragged onto the New File column**
+      (`DragCopy`: arms after 6 px so click/select/expand/context-menu are
+      untouched; multi-selection drags together; a ghost label follows the
+      cursor; drops anywhere else are no-ops — loaded PSUs are read-only, the
+      New File column is the only target). Staged rows keep themselves A-Z
+      under Studies (incl. the generated New Study), each study's models, and
+      Pures / Mixtures. Staged items render exactly like their source column (same lazy
+      subtrees: Input/Discharge fields, compositions, weather fields — read
+      from the source workspace; iids namespaced `k|…` so several sources
+      coexist in one tree, see `TreeColumn`). **Staged Studies are
+      containers**: copying a Study creates a named container row and stages
+      each of its models into it individually (same-named studies merge;
+      removing a container removes its staged models). Individually copied
+      models land in the generated **New Study** container by default, or —
+      via drag-and-drop — in **a specific study container** by dropping on it
+      (or anything inside it). **Linked materials travel automatically**
+      (name/GUID identity, not PS pointers): a model stages its
+      `material_of()` streamType, a mixture its component pures, a study every
+      model's material. Dedup by name per group / per study container;
+      right-click a staged row to remove (an emptied New Study disappears).
+      `NewFileColumn.staged` (group / label / source ws / ids) plus
+      `NewFileColumn.containers` (study containers: label / source ws / ids)
+      are the writer's input — nothing is written to disk yet.
+- [x] **Material equality engine** (`material_signature` / `signature_diff` in
+      `phast/psu.py`; see "Frozen and identity vs. equality" below). Wired into
+      New File staging: a same-named material from a *different* file is
+      compared on content — identical → silent dedup; different → the **modal
+      duel dialog** (the Compare-window tree: the user-facing material rows
+      plus one red row per signature difference via `signature_rows()`, with
+      "Keep staged" / "Use new" buttons — same pattern as Vessel/Source name
+      clashes). Same-file collisions are the same node (PHAST enforces unique
+      material names). Import-and-rename arrives with the writer. Pures also
+      display-simplified: they expand to only a Note row.
+- [x] **Model name-clash duel**: copying a Vessel/Source whose name is already
+      staged under New Study opens a **modal** compare window (same format as
+      Compare: Study, Input/Discharge fields, material as normalized mole %,
+      differing rows red) with a *Keep staged* / *Use new* button per column.
+      The winner (and its linked material) stays; the loser is discarded. A
+      replaced model's old material remains staged (remove it by hand).
+      Model names can legitimately repeat across Studies, so the clash check
+      applies per study container.
+- [x] **Writer v1 — transfer to new file** (`psu.write_psu` + the New File
+      column's **Save…** button → save dialog). The *template* (the most
+      common source workspace among staged items) supplies scaffolding —
+      header, global parameter sets, system/package, weather folder — with its
+      own Projects/streamTypes/Weathers/registry components stripped and the
+      staged ones put in. Byte-conservative: items sourced from the template
+      keep their original blocks verbatim (ids untouched); items from other
+      files are grafted with fresh ids (allocated past the template's max),
+      internal `PS` pointers remapped, graft roots re-anchored (model → its
+      study container's Project, streamType → `package`, registry component →
+      the registry `ComponentFolder`, Weather → `WeatherFolder`), and pointers
+      leaving a graft matched into the kept template by (class, name) — 
+      unresolved ones warn. A generated New Study clones the template's first
+      Project scaffolding (minus models) and renames it. Each staged material
+      carries one registry component per chemical (frozen preferred). GUID/CAS
+      strings are copied as-is (that is how materials link). Self-check
+      round-trips a sample (write → reparse → outline/materials/frozen-set/
+      model-inputs equal). **PHAST-validated 2026-07-10**, both paths: (a) 4
+      models copied from one file, and (b) a **cross-file mix** — several
+      Vessels/Sources from each of the two MPC PSUs into one new file — both
+      opened in PHAST without error (the cross-file case exercises fresh-id
+      grafting, PS remap, extern matching, and dual-source materials/registry
+      components). **Functionally verified in PHAST too**: transferred models
+      from both sources *ran*, and rerun results matched the originating
+      files; a forced material name conflict resolved through the duel dialog
+      persisted correctly in the saved PSU. v1 limits: foreign-file Parameters
+      are not transferred (warned); results nodes travel only when part of a
+      staged subtree.
+- [ ] **Edit staged objects** (next session): manually modify the New File's
+      objects before saving — needs a per-staged-item value-override layer that
+      `write_psu` applies when rewriting blocks (see HANDOFF)
+- [ ] **Excel export of the New File** (next session): stdlib-only constraint
+      applies — CSV is free; real `.xlsx` means hand-rolled zip+xml (doable) or
+      relaxing the no-dependency rule (decision pending)
+- [ ] **Writer — merge into existing file**; then import-and-rename (fresh
+      name + `guidHandle`) and results transfer — see [`HANDOFF.md`](HANDOFF.md)
 
 ### Model fields: Vessel vs Source
 
@@ -114,6 +201,15 @@ apply (Sources have no Pressure / Volume / Leak Size).
 A user note lives in a child `Notes` node (`-A SA Notes` string array); `_note()`
 reads it. It's the last Input field on a Vessel/Source, and the mixture's own note
 is appended as the last row of the Material node (after the last component).
+
+Each model also expands to a **Bund** section (`model_bund()`): the section row
+resolves **Yes**/**No** in the Type column from `LocationData.Dike`; expanding
+shows Bund Area (`LocationData.DikeArea`, stored m² — the attribute only exists
+once a bund is set), Bund Height (the model's `PoolVapnParameters.BundHeight`),
+and **Eq. Bund Rad.** — *not stored*: the radius of the circle with the bund's
+area, √(area/π), labelled "(derived)". All three show `-` when No. Area honours
+the units dropdown (m² / ft²); heights use the large length unit. Confirmed
+against `Sample_Bund.PSU`.
 
 `Mass` and `Volume` are **both stored**, but only one is the user's input (state
 `7`, shown **bold**); PHAST computes the other from it (state `1`). `Building`
@@ -172,6 +268,7 @@ self-check asserts against them when present:
 | File | Confirms |
 |---|---|
 | `Sample_Frozen` / `Sample_Unfrozen` | frozen ⇔ registry component has `DataItem`s |
+| `Sample_FrozenModified` | equality: an edited property (laminar burning velocity 0.464→0.6) lands **only** in the registry component's `DataItem.equationCoefficients` |
 | `Sample_ScenarioTypes` | EventCode → Type names |
 | `Sample_Direction` | Building.Direction → Horizontal / Horizontal Impingement |
 | `Sample_States-Phases` | PhaseCode(s) → Vapor / Liquid / 2-Phase (Vessel + Source) |
@@ -181,6 +278,9 @@ self-check asserts against them when present:
 | `Sample_MoleMassBasis` | a mole- and a mass-based mixture (no basis flag on disk) |
 | `Sample_Notes` | note on a Vessel/Source and on a mixture |
 | `Sample_PasquillStability` | PasqIndex → A..G (with half-classes) + weather note |
+| `Sample_Bund` | bund = `LocationData.Dike`; area `LocationData.DikeArea` (only present once set); height model's `PoolVapnParameters.BundHeight` (vessels 'Bund' 123 m²/0.5 m vs 'NoBund') |
+| `Sample_EmptyStudy` | a fresh PHAST file: empty study = `Project` + `Local Parameters` only; **zero** streamTypes/registry components (a material-less file is legitimate); 3 default weathers. Writer self-check grafts a full study + materials into it cross-file |
+| `Sample_EmptyStudyNoWeather` | a PHAST-saved file with an **empty `WeatherFolder`** — a zero-weather file is legitimate, matching the writer's output when no weathers are staged |
 
 Molecular weights come from `phast/mw_table.json`, a snapshot of the PHAST
 material database export `matls.xpu` (git-ignored). The self-check also asserts
@@ -204,8 +304,15 @@ system → package
   └ ComponentFolder (global component registry)
 ```
 
-Each mixture (`streamType` subtree) carries its **own** frozen copy of every
-chemical's properties. "Sharing" is logical (by name/GUID/CAS), not physical.
+What a `streamType` subtree actually stores (measured across all 276 big-file
+materials): the composition (`moleAmount`), ~20 **phase-level `Property`
+values** under the `total` phase (criticalPressure etc. — stored numbers,
+`RunState 5` = calculated by PHAST from install data + composition at save
+time; every mixture has them, 32 of 59 pures too), and 95 **`Method`** nodes
+recording each property's `SelectedMethod`. It does **not** carry per-chemical
+correlations — zero `DataItem`s exist inside any streamType subtree; those
+live only under the *registry* component, and only when frozen. "Sharing"
+between materials is logical (by name/GUID/CAS), not physical.
 
 A model resolves to its material via `ModelMaterial.StreamGuid` → the stream's
 `guidHandle` → its `streamType` (`model_material()`; the GUI shows this as an
@@ -294,6 +401,11 @@ git-ignored — only the extracted table is committed).
 - So an unfrozen material with a matching name is *not* safe to assume identical
   — it resolves to whatever the target install's defaults are. The GUI now flags
   each pure as frozen / unfrozen for this reason.
+- **PHAST enforces unique names for pure chemicals and mixtures** (per user,
+  2026-07-07). So within a file, name is a true key for materials, and a
+  cross-file name match is *the* candidate pair — no fuzzy matching needed.
+  It also means import-and-rename must generate a fresh unique name (and a
+  fresh `guidHandle`) or PHAST will reject the file.
 - A name/CAS/GUID match is **identity**, not **equality**. Before merging
   same-named Materials, Models, or Weathers, compare the *content* PHAST would
   use — for a material, its frozen `DataItem` correlations (names + coefficients
@@ -302,16 +414,42 @@ git-ignored — only the extracted table is committed).
   the user (keep target / keep source / import-and-rename); missing → import.
   An unfrozen material has no values to compare, so it's inherently a "verify in
   the destination" case.
+- **The material equality engine is `material_signature(ws, st)` +
+  `signature_diff(a, b)`** in `phast/psu.py`. The signature is the content
+  PHAST uses: composition (raw `moleAmount` per component), each component
+  chemical's **registry** `DataItem` correlations (`equationString` +
+  `equationCoefficients`, floats compared with `math.isclose`), and the
+  streamType's `Method` → `SelectedMethod` choices. Where the values live was
+  pinned by `Sample_Frozen` vs `Sample_FrozenModified`: the edit changes only
+  the registry component's DataItem coefficients — the streamType's own
+  component copies carry **no** DataItems, and its Method nodes only name the
+  selected method — plus the stored phase-level `Property` values (see the
+  linkage section above). `signature_diff` returns `(conflicts, verifies,
+  notes)`: `conflicts` = stored *input* content differs; `verifies` = a
+  chemical is unfrozen on either side (nothing stored — equality undecidable;
+  "unfrozen in both" is benign for the output file, since both copies resolve
+  to the destination install's defaults, and the staging dedup treats it so);
+  `notes` = the stored *calculated* `Property` values differ — evidence the
+  sources differed (e.g. different installs) even with nothing frozen, but the
+  destination may recompute them at load, so they're softer than conflicts.
+  The self-check asserts the sample pair's only diff is
+  `PROPANE · laminarBurningVelocity`, and that Molar vs Mass Basis mixtures
+  produce `property criticalTemperature` notes.
 
-### Writer mechanics (next milestone)
+### Writer mechanics (v1 shipped; merge-into-existing still open)
 
-- Round-trip must be byte-faithful enough that PHAST re-opens the file; only
-  validatable by opening the output in PHAST (not automatable here).
-- Node `id`s are global; transferring into an existing file needs id
-  renumbering with every `PS` pointer (incl. `Parent`) remapped consistently,
-  **and** GUID/CAS references kept consistent (or deduped to the target's).
-- **`closure()` gap:** it currently follows only `PS` pointers, so it misses the
-  GUID/CAS-linked material/mixture graph. The transfer-set must also resolve
-  `StreamGuid`/`MaterialCasId`/`guidHandle` via a GUID→node index. Defined task.
-- Results nodes (`*Results`, `Success`, history) are excluded from input-only
-  transfers; results transfer is a later task.
+- Round-trip proved byte-faithful enough: PHAST re-opens `write_psu` output,
+  runs the transferred models, and reproduces their source-file results
+  (validated 2026-07-10). Still not automatable — every writer change needs a
+  fresh PHAST open-test.
+- Node `id`s are global; `write_psu` keeps template-sourced blocks verbatim
+  (ids untouched) and grafts cross-file blocks with fresh ids + full `PS`
+  remap. GUID/CAS strings are copied as-is. **Merge into an existing file**
+  reuses this machinery with the target as an unstripped template plus a
+  staged-vs-target dedup pass — still open.
+- **`closure()` gap** (display/preview only): it follows only `PS` pointers,
+  missing the GUID/CAS material graph — the transfer-set *preview* undercounts.
+  The writer itself is unaffected: staging carries materials and registry
+  components explicitly.
+- Results nodes (`*Results`, `Success`, history) travel only inside staged
+  subtrees; deliberate results transfer is a later task.

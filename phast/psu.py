@@ -26,6 +26,7 @@ This module only *reads*. Merge/transfer (writing) is a separate concern.
 """
 from __future__ import annotations
 import io
+import math
 import os
 import json
 from dataclasses import dataclass, field
@@ -58,6 +59,12 @@ KEEP_ATTRS = {
     "ReleaseRates", "Velocities", "LiquidFractions", "Durations", "Temperatures",
     # marks a Source that was generated from a Vessel (is_linked_source)
     "UseBurstPressure", "BurstPressure",
+    # model bund (model_bund): LocationData.Dike = yes/no, .DikeArea = m²
+    # (attr only present once set); model's PoolVapnParameters.BundHeight = m
+    "Dike", "DikeArea", "BundHeight",
+    # material equality (material_signature): a DataItem's correlation name and
+    # a Method's selected calculation method
+    "equationString", "SelectedMethod",
 }
 
 # Array attributes to keep in full (Node.arrays) rather than just the first
@@ -86,6 +93,7 @@ _DEFAULT_UNITS = {
     "temperature": (lambda k: k - 273.15, "°C"),
     "mass": (lambda m: m, "kg"),
     "volume": (lambda v: v, "m³"),
+    "area": (lambda a: a, "m²"),
     "leak": (lambda m: m * 1000, "mm"),
     "height": (lambda m: m, "m"),
     "rate": (lambda r: r, "kg/s"),
@@ -98,6 +106,7 @@ _FACET_UNITS = {
     "temperature": (lambda k: (k - 273.15) * 9 / 5 + 32, "°F"),
     "mass": (lambda m: m / 0.45359237, "lb"),
     "volume": (lambda v: v * 264.1720524, "USgal"),
+    "area": (lambda a: a / 0.09290304, "ft²"),
     "leak": (lambda m: m / 0.0254, "in"),
     "height": (lambda m: m / 0.3048, "ft"),
     "rate": (lambda r: r / 0.45359237, "lb/s"),
@@ -107,8 +116,8 @@ _FACET_UNITS = {
 }
 # Insertion order = dropdown order; first is the default.
 UNIT_SYSTEMS = {
-    "Default (barg, C, kg, m3, mm, m, kg/s, m/s, s)": _DEFAULT_UNITS,
-    "FACET (psig, F, lb, USgal, in, ft, lb/s, ft/s, s)": _FACET_UNITS,
+    "Default (barg, C, kg, m3, m2, mm, m, kg/s, m/s, s)": _DEFAULT_UNITS,
+    "FACET (psig, F, lb, USgal, ft2, in, ft, lb/s, ft/s, s)": _FACET_UNITS,
 }
 DEFAULT_UNITS = _DEFAULT_UNITS
 
@@ -151,6 +160,7 @@ class Workspace:
     children: dict[int, list[int]] = field(default_factory=dict)
     stream_by_guid: dict = field(default_factory=dict)  # stream guidHandle -> streamType node
     mw_by_component: dict = field(default_factory=dict)  # component name -> molecular weight (frozen only)
+    xt_base: dict = field(default_factory=dict)  # -XT class label -> base class (for the writer)
 
     def child_ids(self, nid: int) -> list[int]:
         return self.children.get(nid, [])
@@ -197,13 +207,17 @@ def parse(path: str) -> Workspace:
     """
     nodes: dict[int, Node] = {}
     cur_cls = ""
+    xt_base: dict[str, str] = {}
     it = enumerate(iter_lines(path))
     next(it), next(it), next(it)  # three header lines
     nextline = lambda: next(it)[1]   # noqa: E731
     for line0, s in it:
         if s.startswith("-XT "):
             # Label is the type discriminator (Vessel, Weather, ...).
-            cur_cls = s[4:].split(":", 1)[0]
+            head = s[4:]
+            cur_cls = head.split(":", 1)[0]
+            if ":" in head:   # "Label:Base <count>" -> remember Base for the writer
+                xt_base[cur_cls] = head.split(":", 1)[1].rsplit(" ", 1)[0]
             continue
         if not s.startswith("-XO "):
             continue
@@ -236,7 +250,11 @@ def parse(path: str) -> Workspace:
             elif typ in ARRAY:
                 flags = nextline()          # per-attr state code
                 cnt = int(nextline())
-                if attr in KEEP_ARRAYS or (name == "molecularWeight" and attr == "equationCoefficients"):
+                # kept in full for material_signature: equationCoefficients
+                # (frozen DataItem correlations) and Property.Result (the
+                # mixture-level values PHAST calculates and saves per phase)
+                if attr in KEEP_ARRAYS or attr == "equationCoefficients" \
+                        or (attr == "Result" and cur_cls == "Property"):
                     vals = [nextline() for _ in range(cnt)]
                     karrays[attr] = vals
                     first = vals[0] if vals else None
@@ -255,7 +273,7 @@ def parse(path: str) -> Workspace:
                           kept, kflags, karrays)
 
     root = next(nid for nid, nd in nodes.items() if nd.parent is None)
-    ws = Workspace(path, nodes, root)
+    ws = Workspace(path, nodes, root, xt_base=xt_base)
     for nd in nodes.values():
         if nd.parent is not None:
             ws.children.setdefault(nd.parent, []).append(nd.id)
@@ -303,15 +321,168 @@ def frozen_chemicals(ws: "Workspace") -> set[str]:
     database on load — meaning two files' same-named unfrozen chemicals are not
     guaranteed identical. Confirmed against examples/Sample_Frozen/Unfrozen.PSU.
     """
-    out: set[str] = set()
-    for n in ws.nodes.values():
-        if n.cls != "component":
-            continue
+    return {name for name, n in _registry_components(ws).items()
+            if any(ws.nodes[k].cls == "DataItem" for k in ws.child_ids(n.id))}
+
+
+def _registry_components(ws: "Workspace") -> dict[str, "Node"]:
+    """Chemical name -> its registry component (system -> package ->
+    ComponentFolder -> component) — where frozen DataItems live."""
+    out: dict[str, "Node"] = {}
+    for n in ws.by_class("component"):
         cf = ws.nodes.get(n.parent)
         pk = ws.nodes.get(cf.parent) if cf else None
         if cf and cf.cls == "ComponentFolder" and pk and pk.cls == "package":
-            if any(ws.nodes[k].cls == "DataItem" for k in ws.child_ids(n.id)):
-                out.add(n.name)
+            out[n.name] = n
+    return out
+
+
+def material_signature(ws: "Workspace", st: "Node") -> dict:
+    """The content PHAST uses for a material, for cross-file *equality* (a name
+    match is only identity):
+
+        {"composition": {chemical: mole amount},
+         "chemicals":   {chemical: {DataItem: (equationString, (coeffs...))}
+                         or None if unfrozen},
+         "methods":     {Method name: SelectedMethod},
+         "properties":  {Property name: (Result values...)}}
+
+    Frozen values live in the *registry* component's DataItems — confirmed by
+    Sample_Frozen vs Sample_FrozenModified: an edited laminar burning velocity
+    changes only that DataItem's equationCoefficients; the streamType's own
+    component copies carry no DataItems, and its Method nodes only name the
+    selected calculation method (compared via "methods"). An unfrozen chemical
+    has nothing saved (None) -> "verify in destination", not comparable.
+
+    "properties" are the ~20 phase-level Property values every material stores
+    frozen or not (criticalPressure etc., RunState 5 = calculated by PHAST from
+    install data + composition at save time). Comparable even when chemicals
+    are unfrozen — a diff is evidence the sources differed (e.g. different
+    installs) — but the destination may recompute them at load, so they are
+    reported as notes, not hard conflicts.
+    """
+    comps = components(ws, st)
+    stream = _child(ws, st.id, "stream")
+    total = next((ws.nodes[p] for p in ws.child_ids(stream.id)
+                  if ws.nodes[p].cls == "phase" and ws.nodes[p].name == "total"),
+                 None) if stream else None
+    moles = [float(a) for a in total.arrays.get("moleAmount", [])] if total else []
+    reg = _registry_components(ws)
+    chems: dict[str, dict | None] = {}
+    for c in comps:
+        n = reg.get(c)
+        items = {}
+        for k in (ws.child_ids(n.id) if n else []):
+            d = ws.nodes[k]
+            if d.cls == "DataItem":
+                items[d.name] = (d.attrs.get("equationString", ""),
+                                 tuple(float(v) for v in
+                                       d.arrays.get("equationCoefficients", [])))
+        chems[c] = items or None
+    sub = ws.subtree(st.id)
+    return {"composition": dict(zip(comps, moles)) if len(moles) == len(comps)
+                           else dict.fromkeys(comps, 0.0),
+            "chemicals": chems,
+            "methods": {ws.nodes[i].name: ws.nodes[i].attrs.get("SelectedMethod", "")
+                        for i in sub if ws.nodes[i].cls == "Method"},
+            "properties": {ws.nodes[i].name:
+                               tuple(float(v) for v in
+                                     ws.nodes[i].arrays.get("Result", []))
+                           for i in sub if ws.nodes[i].cls == "Property"}}
+
+
+def signature_diff(sa: dict, sb: dict) -> tuple[list[str], list[str], list[str]]:
+    """(conflicts, verifies, notes) between two material_signature() results.
+
+    conflicts = stored *input* content differs (real merge conflict). verifies
+    = nothing stored to compare — a chemical unfrozen on either side resolves
+    to that install's defaults, so equality is undecidable ("verify in the
+    destination"). notes = stored *calculated* Property values differ —
+    evidence the sources differed (e.g. different installs) even when nothing
+    is frozen, but the destination may recompute them at load (only checkable
+    in PHAST). All three empty = same content, safe to dedup.
+    """
+    from math import isclose
+    eq = lambda x, y: isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)
+    conflicts, verifies, notes = [], [], []
+    ca, cb = sa["composition"], sb["composition"]
+    for n in sorted(set(ca) | set(cb), key=str.lower):
+        if n not in ca or n not in cb:
+            conflicts.append(f"component {n}: only in one file")
+        elif not eq(ca[n], cb[n]):
+            conflicts.append(f"component {n}: amount {ca[n]:g} vs {cb[n]:g}")
+    for n in sorted(set(sa["chemicals"]) & set(sb["chemicals"]), key=str.lower):
+        da, db = sa["chemicals"][n], sb["chemicals"][n]
+        if da is None and db is None:
+            verifies.append(f"{n}: unfrozen in both files (each uses its "
+                            "install's defaults)")
+            continue
+        if da is None or db is None:
+            verifies.append(f"{n}: frozen in one file, unfrozen in the other")
+            continue
+        for di in sorted(set(da) | set(db), key=str.lower):
+            if di not in da or di not in db:
+                conflicts.append(f"{n} · {di}: only in one file")
+            elif da[di][0] != db[di][0]:
+                conflicts.append(f"{n} · {di}: correlation {da[di][0]!r} vs {db[di][0]!r}")
+            elif len(da[di][1]) != len(db[di][1]) or \
+                    not all(eq(x, y) for x, y in zip(da[di][1], db[di][1])):
+                conflicts.append(f"{n} · {di}: coefficients differ")
+    ma, mb = sa["methods"], sb["methods"]
+    for m in sorted(set(ma) | set(mb), key=str.lower):
+        if ma.get(m) != mb.get(m):
+            conflicts.append(f"method {m}: {ma.get(m, '(absent)')} vs {mb.get(m, '(absent)')}")
+    pa, pb = sa["properties"], sb["properties"]
+    for p in sorted(set(pa) | set(pb), key=str.lower):
+        fmt = lambda t: ", ".join(f"{v:g}" for v in t) or "(empty)"
+        if p not in pa or p not in pb:
+            notes.append(f"property {p}: only in one file")
+        elif len(pa[p]) != len(pb[p]) or \
+                not all(eq(x, y) for x, y in zip(pa[p], pb[p])):
+            notes.append(f"property {p}: {fmt(pa[p])} vs {fmt(pb[p])}")
+    return conflicts, verifies, notes
+
+
+def signature_rows(sa: dict, sb: dict) -> list[tuple[str, str, str]]:
+    """(label, side-a display, side-b display) for every signature difference —
+    the material-conflict dialog's tree rows. Same comparisons as
+    signature_diff, but per-side values so each file gets its own column;
+    identical entries are omitted ('—' = absent on that side)."""
+    eq = lambda x, y: math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)
+    veq = lambda a, b: len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
+    fmt = lambda t: ", ".join(f"{v:g}" for v in t) or "(empty)"
+    out = []
+    ca, cb = sa["composition"], sb["composition"]
+    for n in sorted(set(ca) | set(cb), key=str.lower):
+        if not (n in ca and n in cb and eq(ca[n], cb[n])):
+            out.append((f"Component · {n}",
+                        f"{ca[n]:g}" if n in ca else "—",
+                        f"{cb[n]:g}" if n in cb else "—"))
+    for n in sorted(set(sa["chemicals"]) & set(sb["chemicals"]), key=str.lower):
+        da, db = sa["chemicals"][n], sb["chemicals"][n]
+        if da is None and db is None:
+            continue   # both unfrozen: nothing stored, nothing to show
+        if da is None or db is None:
+            frz = lambda d: (f"frozen ({len(d)} correlations)" if d
+                             else "unfrozen (uses defaults)")
+            out.append((f"Chemical · {n}", frz(da), frz(db)))
+            continue
+        for di in sorted(set(da) | set(db), key=str.lower):
+            xa, xb = da.get(di), db.get(di)
+            if xa is not None and xb is not None and xa[0] == xb[0] and veq(xa[1], xb[1]):
+                continue
+            disp = lambda x: f"{x[0]} [{fmt(x[1])}]" if x is not None else "—"
+            out.append((f"{n} · {di}", disp(xa), disp(xb)))
+    ma, mb = sa["methods"], sb["methods"]
+    for m in sorted(set(ma) | set(mb), key=str.lower):
+        if ma.get(m) != mb.get(m):
+            out.append((f"Method · {m}", ma.get(m, "—"), mb.get(m, "—")))
+    pa, pb = sa["properties"], sb["properties"]
+    for p in sorted(set(pa) | set(pb), key=str.lower):
+        if not (p in pa and p in pb and veq(pa[p], pb[p])):
+            out.append((f"Property · {p}",
+                        fmt(pa[p]) if p in pa else "—",
+                        fmt(pb[p]) if p in pb else "—"))
     return out
 
 
@@ -407,6 +578,9 @@ def _note(ws: "Workspace", node: "Node") -> str:
     """The user note on a node (its child `Notes` object's SA text), or '' if none."""
     n = _child(ws, node.id, "Notes")
     return " ".join(n.arrays.get("Notes", [])).strip() if n else ""
+
+
+note = _note   # public: the GUI shows a Pure's note as its only child row
 
 
 def _clean(v):  # a plausible hand-entered value: within PHAST's float artifact of a
@@ -588,20 +762,25 @@ def material_rows(ws: "Workspace", st: "Node", dual: bool = False,
     return basis, rows + [("Note", _note(ws, st) or "-")]
 
 
+def material_of(ws: "Workspace", node: "Node") -> "Node | None":
+    """The streamType (material) a Vessel/Source uses, resolved via
+    ModelMaterial.StreamGuid -> the stream's guidHandle. None if unresolvable."""
+    if node.cls not in ("Vessel", "Source"):
+        return None
+    mm = _child(ws, node.id, "ModelMaterial")
+    return ws.stream_by_guid.get(mm.attrs.get("StreamGuid")) if mm else None
+
+
 def model_material(ws: "Workspace", node: "Node") -> tuple[str, list[tuple]]:
     """(material label, composition rows A-Z + Note) for a Vessel/Source.
 
-    Resolved via ModelMaterial.StreamGuid -> the stream's streamType. The label is
-    the mixture (or, for a pure, chemical) name plus the detected composition basis,
-    e.g. "005-051 (mass %)". Rows are dual + normalized (name, mole %, mass %)
-    triples — what the model effectively uses (a summation miss is renormalised;
-    the flag stays on the label). Returns ("-", []) if the material can't be
-    resolved.
+    Resolved via material_of(). The label is the mixture (or, for a pure,
+    chemical) name plus the detected composition basis, e.g. "005-051 (mass %)".
+    Rows are dual + normalized (name, mole %, mass %) triples — what the model
+    effectively uses (a summation miss is renormalised; the flag stays on the
+    label). Returns ("-", []) if the material can't be resolved.
     """
-    if node.cls not in ("Vessel", "Source"):
-        return ("-", [])
-    mm = _child(ws, node.id, "ModelMaterial")
-    st = ws.stream_by_guid.get(mm.attrs.get("StreamGuid")) if mm else None
+    st = material_of(ws, node)
     if st is None:
         return ("-", [])
     basis, rows = material_rows(ws, st, dual=True, normalize=True)
@@ -707,6 +886,43 @@ def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
     return rows
 
 
+def model_bund(ws: "Workspace", node: "Node", units=None) -> tuple[bool, list[Field]]:
+    """(has_bund, [Bund Area, Bund Height, Eq. Bund Rad.]) for a Vessel/Source.
+
+    Bund yes/no = LocationData.Dike == 1. The area is LocationData.DikeArea
+    (m² — the attribute only exists once a bund is set) and the height the
+    model's PoolVapnParameters.BundHeight (m). Eq. Bund Rad. is NOT stored: it
+    is the radius of the circle with the bund's area, sqrt(area/pi), derived
+    here for display. No bund -> all three fields '-'. Confirmed against
+    Sample_Bund.PSU (vessel 'Bund': 123 m² / 0.5 m; vessel 'NoBund').
+    """
+    if node.cls not in ("Vessel", "Source"):
+        return False, []
+    units = units or DEFAULT_UNITS
+    loc = _child(ws, node.id, "LocationData")
+    if not (loc and loc.attrs.get("Dike") == "1"):
+        return False, [Field("Bund Area", "-"), Field("Bund Height", "-"),
+                       Field("Eq. Bund Rad.", "-")]
+    pvp = _child(ws, node.id, "PoolVapnParameters")
+
+    def q(v, quantity):
+        if v is None:
+            return "-"
+        conv, label = units[quantity]
+        return f"{conv(v):.4g} {label}"
+
+    def st(n, attr):   # bold user-set, green left-at-default (as elsewhere)
+        return {"7": "input", "6": "default"}.get(n.aflags.get(attr, "") if n else "", "")
+
+    area = _f(loc.attrs.get("DikeArea"))
+    height = _f(pvp.attrs.get("BundHeight")) if pvp else None
+    rad = math.sqrt(area / math.pi) if area is not None and area >= 0 else None
+    rv = q(rad, "height")
+    return True, [Field("Bund Area", q(area, "area"), st(loc, "DikeArea")),
+                  Field("Bund Height", q(height, "height"), st(pvp, "BundHeight")),
+                  Field("Eq. Bund Rad.", rv + (" (derived)" if rv != "-" else ""))]
+
+
 # label, Vessel attr (DischargeResults), Source attr (Dispersion), unit quantity
 # (None = dimensionless, e.g. Liquid Fraction). Vessel values live on a
 # DischargeResults node (present only if run + saved); Source values on the
@@ -778,6 +994,322 @@ def read_block(path: str, node: Node) -> list[str]:
             break
         out.append(s)
     return out
+
+
+# --------------------------------------------------------------------------
+# Writer: assemble a new PSU from staged content (the "transfer to new file"
+# milestone). Byte-conservative: kept blocks are copied verbatim from their
+# source files; only grafted blocks get their Node id / PS pointer lines
+# rewritten. Only truly validatable by opening the output in PHAST.
+
+def _sniff_sep(path: str) -> str:
+    """The template's line separator (PSU files are UTF-16LE)."""
+    with open(path, "rb") as f:
+        return "\r\n" if b"\r\x00\n\x00" in f.read(4096) else "\n"
+
+
+def _collect_blocks(ws: "Workspace", ids) -> dict[int, list[str]]:
+    """Exact source lines of many blocks in one streaming pass of ws.path."""
+    spans = sorted((ws.nodes[i].line0, ws.nodes[i].line1, i) for i in set(ids))
+    out: dict[int, list[str]] = {}
+    k, cur = 0, None
+    for idx, s in enumerate(iter_lines(ws.path)):
+        if cur is None:
+            if k >= len(spans):
+                break
+            if idx < spans[k][0]:
+                continue
+            cur = out[spans[k][2]] = []
+        cur.append(s)
+        if idx >= spans[k][1]:
+            cur = None
+            k += 1
+    return out
+
+
+def _transform_block(lines, new_id, resolve, parent_override=None, rename=None):
+    """A grafted block: same source lines with the Node id renumbered and every
+    PS pointer value remapped (Parent of the graft root overridden). Walks the
+    block structurally so array values that merely look like attr lines are
+    never touched."""
+    out = list(lines)
+    if rename is not None:
+        out[0] = f"-XO {rename}"
+    parts = out[1].split(" ")          # "Node <id> <flags> <key>"
+    parts[1] = str(new_id)
+    out[1] = " ".join(parts)
+    k = 2
+    while k < len(out) and out[k] != "*":
+        _, typ, attr = out[k].split(" ", 2)
+        if typ in SCALAR:
+            if typ == "PS":
+                if attr == "Parent" and parent_override is not None:
+                    out[k + 2] = str(parent_override)
+                else:
+                    out[k + 2] = str(resolve(int(out[k + 2])))
+            k += 3
+        else:                          # header + state + count + values
+            k += 3 + int(out[k + 2])
+    return out
+
+
+def write_psu(out_path: str, name: str, template: "Workspace",
+              studies, materials, weathers, params=None) -> list[str]:
+    """Write a new workspace assembled from staged content.
+
+    `template` supplies the scaffolding (global parameter sets, system/package,
+    weather folder, header): its own Projects, streamTypes, Weathers and
+    registry components are stripped and replaced by the staged ones. Items
+    whose source IS the template keep their original blocks verbatim (ids
+    untouched); items from other files are grafted with fresh ids, internal PS
+    pointers remapped, the graft root's Parent re-anchored, and pointers out of
+    the graft matched into the kept template by (class, name) — unresolved ones
+    are warned and left dangling. Materials link by GUID/CAS *strings*, copied
+    as-is. Each staged material also carries one registry component per
+    chemical name (frozen preferred — that is where the DataItems live).
+
+    studies:   [(label, src_ws | None, src_project_id | None,
+                 [(model_ws, model_id), ...])]   (None = generated New Study:
+               its scaffolding is cloned from the template's first Project)
+    materials: [(ws, streamType_id)]
+    weathers:  [(ws, weather_id)]
+    params:    (ws, id) or None — v1 keeps the template's parameters either
+               way; a foreign source only warns.
+
+    Returns a list of warnings. Only PHAST itself can prove the output valid.
+    """
+    warn: list[str] = []
+    tn = template.nodes
+
+    def tfirst(cls, parent=None):
+        return next((n for n in tn.values() if n.cls == cls and
+                     (parent is None or n.parent == parent)), None)
+
+    sysn = tfirst("system")
+    pkg = tfirst("package", sysn.id) if sysn else None
+    reg = next((tn[c] for c in template.child_ids(pkg.id)
+                if tn[c].cls == "ComponentFolder"), None) if pkg else None
+    wf = tfirst("WeatherFolder")
+
+    # -- 1. strip the template of its own content -------------------------
+    exclude: set[int] = set()
+    for n in tn.values():
+        if n.cls in ("Project", "streamType"):
+            exclude |= template.subtree(n.id)
+        elif n.cls == "Weather" and wf is not None and n.parent == wf.id:
+            exclude |= template.subtree(n.id)
+    if reg is not None:
+        for c in template.child_ids(reg.id):
+            exclude |= template.subtree(c)
+
+    # -- 2. re-include in-place items; plan grafts for everything else ----
+    keep_back: set[int] = set()
+    grafts: list[dict] = []
+    per_ws_map: dict[int, dict[int, int]] = {}   # id(ws) -> {old id: new id}
+    next_id = max(tn) + 1
+
+    def dfs(ws, root_id, skip_cls=()):
+        out, stack = [], [root_id]
+        while stack:
+            i = stack.pop()
+            if ws.nodes[i].cls in skip_cls and i != root_id:
+                continue
+            out.append(i)
+            stack.extend(reversed(ws.child_ids(i)))
+        return out
+
+    def add_graft(ws, root_id, parent_new, skip_cls=(), rename=None) -> int:
+        nonlocal next_id
+        ids = dfs(ws, root_id, skip_cls)
+        m = per_ws_map.setdefault(id(ws), {})
+        for i in ids:
+            m[i] = next_id
+            next_id += 1
+        grafts.append({"ws": ws, "ids": ids, "root": root_id,
+                       "parent": parent_new, "rename": rename})
+        return m[root_id]
+
+    donor = tfirst("Project")
+    anchors: list[int | None] = []
+    claimed: set[int] = set()
+    for label, sws, pid, models in studies:
+        if sws is template and pid in tn and pid not in claimed \
+                and tn[pid].name == label:
+            claimed.add(pid)      # the project stays in place, minus its models
+            ids = template.subtree(pid)
+            for c in template.child_ids(pid):
+                if tn[c].cls in ("Vessel", "Source"):
+                    ids -= template.subtree(c)
+            keep_back |= ids
+            anchors.append(pid)
+            continue
+        dws, dpid = (sws, pid) if sws is not None and pid is not None else (None, None)
+        if dws is None:           # generated study: clone a donor's scaffolding
+            if donor is not None:
+                dws, dpid = template, donor.id
+            else:
+                for mws, _ in models:
+                    p = next((n for n in mws.nodes.values()
+                              if n.cls == "Project"), None)
+                    if p is not None:
+                        dws, dpid = mws, p.id
+                        break
+        if dws is None:
+            warn.append(f"study {label!r}: no donor Project in any source — skipped")
+            anchors.append(None)
+            continue
+        anchors.append(add_graft(dws, dpid, template.root,
+                                 skip_cls=("Vessel", "Source"), rename=label))
+    for (label, sws, pid, models), anchor in zip(studies, anchors):
+        if anchor is None:
+            continue
+        for mws, mid in models:
+            if mws is template and mws.nodes[mid].parent == anchor:
+                keep_back |= template.subtree(mid)   # stays in its own study
+            else:
+                add_graft(mws, mid, anchor)
+
+    reg_pick: dict[str, tuple] = {}   # chemical -> (ws, comp id, frozen)
+    for mws, sid in materials:
+        if mws is template:
+            keep_back |= template.subtree(sid)
+        elif pkg is not None:
+            add_graft(mws, sid, pkg.id)
+        else:
+            warn.append(f"material {mws.nodes[sid].name!r}: template has no "
+                        "system/package — skipped")
+            continue
+        regs = _registry_components(mws)
+        for cname in components(mws, mws.nodes[sid]):
+            cn = regs.get(cname)
+            if cn is None:
+                continue
+            frozen = any(mws.nodes[k].cls == "DataItem"
+                         for k in mws.child_ids(cn.id))
+            cur = reg_pick.get(cname)
+            if cur is None or (frozen and not cur[2]):
+                reg_pick[cname] = (mws, cn.id, frozen)
+            elif frozen and cur[2] and cur[0] is not mws:
+                warn.append(f"chemical {cname!r} is frozen in more than one "
+                            "source; the first one's data was kept")
+    for cname, (cws, cid, _f) in reg_pick.items():
+        if cws is template:
+            keep_back |= template.subtree(cid)
+        elif reg is not None:
+            add_graft(cws, cid, reg.id)
+        else:
+            warn.append(f"chemical {cname!r}: template has no registry "
+                        "ComponentFolder — its data was not carried")
+
+    for wws, wid in weathers:
+        if wws is template:
+            keep_back |= template.subtree(wid)
+        elif wf is not None:
+            add_graft(wws, wid, wf.id)
+        else:
+            warn.append(f"weather {wws.nodes[wid].name!r}: template has no "
+                        "WeatherFolder — skipped")
+    if params is not None and params[0] is not template:
+        warn.append("Parameters staged from another file are not transferred "
+                    "(v1) — the template's parameters are kept")
+
+    keep = (set(tn) - exclude) | keep_back
+    total = len(keep) + sum(len(g["ids"]) for g in grafts)
+
+    # (class, name) index over kept template nodes, for out-of-graft pointers
+    extern: dict[tuple, int] = {}
+    for i in keep:
+        extern.setdefault((tn[i].cls, tn[i].name), i)
+
+    def resolver(ws):
+        m = per_ws_map.get(id(ws), {})
+
+        def res(tgt):
+            if tgt in m:
+                return m[tgt]
+            if ws is template and tgt in keep:
+                return tgt
+            n = ws.nodes.get(tgt)
+            hit = extern.get((n.cls, n.name)) if n is not None else None
+            if hit is not None:
+                return hit
+            warn.append(f"unresolved pointer to "
+                        f"{n.cls if n else '?'} {n.name if n else tgt!r} — left as-is")
+            return tgt
+        return res
+
+    blocks_by_ws: dict[int, dict[int, list[str]]] = {}
+    for g in grafts:
+        blocks_by_ws.setdefault(id(g["ws"]), {})
+    for wsid in blocks_by_ws:
+        ws = next(g["ws"] for g in grafts if id(g["ws"]) == wsid)
+        want = [i for g in grafts if g["ws"] is ws for i in g["ids"]]
+        blocks_by_ws[wsid] = _collect_blocks(ws, want)
+
+    # -- 3. stream the template through, then append the grafts -----------
+    sep = _sniff_sep(template.path)
+    by_line0 = {n.line0: n for n in tn.values()}
+    it = enumerate(iter_lines(template.path))
+    next(it)                    # original header line 1 (name) — rewritten
+    _, keepline = next(it)      # header line 2, copied verbatim
+    next(it)                    # original NodeCount — rewritten
+    with io.open(out_path, "w", encoding="utf-16", newline="") as f:
+        w = lambda s: f.write(s + sep)   # noqa: E731
+        w(f"XobjectApplication 10 {name}")
+        w(keepline)
+        w(f"NodeCount {total}")
+        for idx, s in it:
+            if not s.startswith("-XT "):
+                continue        # stray line between groups (defensive)
+            head = s[4:].rsplit(" ", 1)[0]
+            blocks = []
+            while True:
+                idx2, ln = next(it)
+                if not ln.startswith("-XO "):
+                    break       # the group's closing "*"
+                node = by_line0[idx2]
+                blk = [ln] + [next(it)[1]
+                              for _ in range(node.line1 - node.line0)]
+                if node.id in keep:
+                    blocks.append((node, blk))
+            if not blocks:
+                continue
+            w(f"-XT {head} {len(blocks)}")
+            for node, blk in blocks:
+                if node.id == template.root:   # workspace name + node count
+                    blk[0] = f"-XO {name}"
+                    for k, bl in enumerate(blk):
+                        if bl.startswith("-A IS NodeCount"):
+                            blk[k + 2] = str(total)
+                            break
+                for bl in blk:
+                    w(bl)
+            w("*")
+        for g in grafts:
+            ws = g["ws"]
+            res = resolver(ws)
+            m = per_ws_map[id(ws)]
+            blocks = blocks_by_ws[id(ws)]
+            run_cls, run = None, []
+            for i in g["ids"] + [None]:      # None flushes the last run
+                cls = ws.nodes[i].cls if i is not None else None
+                if cls != run_cls:
+                    if run:
+                        base = ws.xt_base.get(run_cls) \
+                            or template.xt_base.get(run_cls, "PhastNode")
+                        w(f"-XT {run_cls}:{base} {len(run)}")
+                        for blk in run:
+                            for bl in blk:
+                                w(bl)
+                        w("*")
+                    run_cls, run = cls, []
+                if i is None:
+                    break
+                run.append(_transform_block(
+                    blocks[i], m[i], res,
+                    parent_override=g["parent"] if i == g["root"] else None,
+                    rename=g["rename"] if i == g["root"] else None))
+    return warn
 
 
 def _self_check():
@@ -864,6 +1396,38 @@ def _self_check():
         assert "PROPANE" not in frozen_chemicals(parse(uf)), "unfrozen sample should not be"
         print("  frozen-detection matches Sample_Frozen/Unfrozen.PSU ground truth")
 
+    # material equality: Sample_FrozenModified = Sample_Frozen with only the
+    # laminar burning velocity edited (0.464 -> 0.6) — the one pinned diff
+    fm = os.path.join(d, "Sample_FrozenModified.PSU")
+    if os.path.exists(fz) and os.path.exists(fm):
+        wa, wb = parse(fz), parse(fm)
+        sa = material_signature(wa, find_material(wa, "PROPANE"))
+        sb = material_signature(wb, find_material(wb, "PROPANE"))
+        assert signature_diff(sa, sa) == ([], [], []), "signature must be self-equal"
+        conflicts, verifies, notes = signature_diff(sa, sb)
+        assert conflicts == ["PROPANE · laminarBurningVelocity: coefficients differ"], \
+            (conflicts, verifies, notes)
+        assert not verifies and not notes, (verifies, notes)
+        assert abs(sa["chemicals"]["PROPANE"]["laminarBurningVelocity"][1][0] - 0.464) < 1e-9
+        assert abs(sb["chemicals"]["PROPANE"]["laminarBurningVelocity"][1][0] - 0.6) < 1e-9
+        print("  equality engine: laminarBurningVelocity is the only PROPANE diff "
+              "(Sample_Frozen vs Sample_FrozenModified)")
+
+    # stored Property values (calculated, saved frozen or not) -> the notes tier
+    mb = os.path.join(d, "Sample_MoleMassBasis.PSU")
+    if os.path.exists(mb):
+        w = parse(mb)
+        s1 = material_signature(w, find_material(w, "Molar Basis"))
+        s2 = material_signature(w, find_material(w, "Mass Basis"))
+        assert len(s1["properties"]) == 22, len(s1["properties"])
+        c, v, n = signature_diff(s1, s2)
+        assert any(x.startswith("component ") for x in c), c    # compositions differ
+        assert any(x.startswith("property criticalTemperature") for x in n), n
+        d1, _, n1 = signature_diff(s1, s1)
+        assert d1 == [] and n1 == []   # self-equal (verifies = unfrozen, allowed)
+        print("  Property values compared (notes tier): Molar vs Mass Basis differ "
+              "on criticalTemperature etc.")
+
     # scenario-type and direction decoding against named-vessel samples
     st = os.path.join(d, "Sample_ScenarioTypes.PSU")
     if os.path.exists(st):
@@ -913,8 +1477,7 @@ def _self_check():
 
     # unit presets convert correctly (FACET: bar->psi, C->F, mm->in, m->ft, m3->USgal)
     v = ws.nodes[8895]  # Pressure 16.89 bar, Leak Size 50.8 mm, Height 0.9144 m
-    facet = {f.label: f.value for f in model_inputs(ws, v, UNIT_SYSTEMS[
-        "FACET (psig, F, lb, USgal, in, ft, lb/s, ft/s, s)"])}
+    facet = {f.label: f.value for f in model_inputs(ws, v, _FACET_UNITS)}
     assert facet["Pressure"].endswith("psig") and abs(float(facet["Pressure"].split()[0]) - 245) < 5, facet
     assert facet["Leak Size"] == "2 in", facet          # 50.8 mm = 2 in
     assert facet["Height"].endswith("ft") and abs(float(facet["Height"].split()[0]) - 3.0) < 0.1, facet
@@ -989,6 +1552,100 @@ def _self_check():
         assert abs(parse(ff).mw_by_component.get("PROPANE", 0) - 44.0965) < 0.01
         print("  molecular weight captured for frozen chemical (PROPANE = 44.10)")
 
+    # bund decoding: vessel 'Bund' (123 m², 0.5 m) vs 'NoBund'
+    bnd = os.path.join(d, "Sample_Bund.PSU")
+    if os.path.exists(bnd):
+        w = parse(bnd)
+        vs = {v.name: v for v in w.by_class("Vessel")}
+        yes, f = model_bund(w, vs["Bund"])
+        assert yes and [x.value for x in f[:2]] == ["123 m²", "0.5 m"], f
+        assert f[2].value == f"{math.sqrt(123 / math.pi):.4g} m (derived)", f[2]
+        assert f[0].state == "input" and f[1].state == "input", f
+        no, f0 = model_bund(w, vs["NoBund"])
+        assert not no and all(x.value == "-" for x in f0), f0
+        ff = {x.label: x.value for x in model_bund(w, vs["Bund"], _FACET_UNITS)[1]}
+        assert ff["Bund Area"] == "1324 ft²", ff   # 123 m² in ft²
+        print("  bund decoding matches Sample_Bund.PSU (Dike/DikeArea + BundHeight; "
+              "Eq. radius derived; 123 m² = 1324 ft²)")
+
+    # writer round-trip: strip + re-include everything from one sample, write,
+    # reparse, and compare the curated outline (PHAST is the real validator)
+    if os.path.exists(mb):
+        import tempfile
+        w = parse(mb)
+        prj = next(n for n in w.nodes.values() if n.cls == "Project")
+        plan_studies = [(prj.name, w, prj.id,
+                         [(w, m.id) for m in study_models(w, prj.id)])]
+        plan_mats = [(w, st.id) for st in w.by_class("streamType")]
+        plan_wx = [(w, x.id) for x in w.by_class("Weather")
+                   if w.nodes[x.parent].cls == "WeatherFolder"]
+        tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_out.PSU")
+        warns = write_psu(tmp, "SelfCheckOut", w, plan_studies, plan_mats, plan_wx)
+        assert not warns, warns
+        w2 = parse(tmp)
+        assert all(n.parent in w2.nodes for n in w2.nodes.values()
+                   if n.parent is not None), "dangling Parent after write"
+        o1 = {(v.label, v.kind, v.count) for v in outline(w)}
+        o2 = {(v.label, v.kind, v.count) for v in outline(w2)}
+        assert o1 == o2, (o1 ^ o2)
+        for st in w.by_class("streamType"):
+            st2 = find_material(w2, st.name)
+            assert st2 is not None and components(w2, st2) == components(w, st)
+        assert frozen_chemicals(w2) == frozen_chemicals(w)
+        for m in study_models(w, prj.id):
+            m2 = find_model(w2, m.name, prj.name)
+            assert m2 is not None
+            assert [f.value for f in model_inputs(w2, m2)] == \
+                   [f.value for f in model_inputs(w, m)]
+        os.remove(tmp)
+        print("  writer round-trip: outline, materials, frozen set and model "
+              "inputs survive write+reparse")
+
+    # writer, hardest case: every staged item is a cross-file graft into the
+    # empty default skeleton (Sample_EmptyStudy = fresh PHAST file)
+    es = os.path.join(d, "Sample_EmptyStudy.PSU")
+    if os.path.exists(es) and os.path.exists(mb):
+        import tempfile
+        we = parse(es)
+        prj0 = next(n for n in we.nodes.values() if n.cls == "Project")
+        assert [we.nodes[c].cls for c in we.child_ids(prj0.id)] == ["ParameterSet"], \
+            "empty study = Project + Local Parameters only"
+        assert not we.by_class("streamType") and not _registry_components(we)
+        w = parse(mb)
+        prj = next(n for n in w.nodes.values() if n.cls == "Project")
+        tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_graft.PSU")
+        warns = write_psu(
+            tmp, "GraftOut", we,
+            [(prj.name, w, prj.id, [(w, m.id) for m in study_models(w, prj.id)])],
+            [(w, st.id) for st in w.by_class("streamType")], [])
+        assert not warns, warns
+        w2 = parse(tmp)
+        assert all(n.parent in w2.nodes for n in w2.nodes.values()
+                   if n.parent is not None), "dangling Parent after graft"
+        for st in w.by_class("streamType"):
+            st2 = find_material(w2, st.name)
+            assert st2 is not None and components(w2, st2) == components(w, st)
+        for m in study_models(w, prj.id):
+            m2 = find_model(w2, m.name, prj.name)
+            assert m2 is not None
+            assert [f.value for f in model_inputs(w2, m2)] == \
+                   [f.value for f in model_inputs(w, m)]
+        wf2 = next(n for n in w2.nodes.values() if n.cls == "WeatherFolder")
+        assert not [c for c in w2.child_ids(wf2.id)
+                    if w2.nodes[c].cls == "Weather"], "no weathers staged"
+        os.remove(tmp)
+        print("  cross-file graft into the Sample_EmptyStudy skeleton reparses "
+              "cleanly (materials, models, inputs intact)")
+
+    # a weather-less WeatherFolder is legitimate (= the writer's output shape
+    # when no weathers are staged) — pinned by a PHAST-saved file
+    en = os.path.join(d, "Sample_EmptyStudyNoWeather.PSU")
+    if os.path.exists(en):
+        wn = parse(en)
+        wfn = next(n for n in wn.nodes.values() if n.cls == "WeatherFolder")
+        assert not wn.child_ids(wfn.id), "expected an empty WeatherFolder"
+        print("  Sample_EmptyStudyNoWeather: an empty WeatherFolder is valid")
+
     # saturated-liquid / ambient-pressure annotations
     po = os.path.join(d, "Sample_PressureAndTemperatureOptions.PSU")
     if os.path.exists(po):
@@ -1028,8 +1685,7 @@ def _self_check():
         assert wx["Summer Day"]["Relative Humidity"] == "64.0%", wx["Summer Day"]
         assert wx["Summer Day"]["Solar Radiation Flux"] == "0.5 kW/m²", wx["Summer Day"]
         facet = {f.label: f.value for f in weather_fields(ws, next(
-            w for w in ws.nodes.values() if w.cls == "Weather"),
-            UNIT_SYSTEMS["FACET (psig, F, lb, USgal, in, ft, lb/s, ft/s, s)"])}
+            w for w in ws.nodes.values() if w.cls == "Weather"), _FACET_UNITS)}
         assert facet["Wind Speed"].endswith("mph"), facet["Wind Speed"]
         print("  weather fields: order + units (m/s | mph, kW/m², 64.0%)")
 
