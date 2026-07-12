@@ -6,12 +6,24 @@ carrying their hidden references along.
 
 `*.PSU` files are git-ignored (they are large; the sample is 532 MB).
 
-> **Status:** read/inspect, cross-file compare, the material equality engine,
-> New File staging (with conflict duels + drag-and-drop), and the
-> **transfer-to-new-file writer are complete and PHAST-validated** (models
-> transferred from both MPC PSUs ran with results matching their sources).
-> Next: editing staged objects + Excel export, then merge-into-existing-file —
-> see [`HANDOFF.md`](HANDOFF.md).
+> **Status:** read/inspect, cross-file compare (incl. individual Weather
+> rows), the material equality engine, New File staging (with conflict duels
+> + drag-and-drop), the **transfer-to-new-file writer**, and
+> **staged-object editing** (value edits incl. Vessel Mass/Volume,
+> vessel/source/weather renames, bund addition, per-segment Source edits,
+> Add Study, bulk edit, on-demand **Remove Results**, and **force a Pure to
+> Unfrozen**) are complete and **PHAST-validated** (2026-07-11–12: every edit
+> type, bulk changes, drag-moved models, weather renames carrying into result
+> names, per-weather result removal, forcing a Pure Unfrozen, and the scoped
+> edit-staling paths — P/T, Leak Size, Height, Bund — all resolved correctly
+> in PHAST). **CSV export** of the staged New File is built (real `.xlsx`
+> deferred). **Edit-staling** strips only the results an edit invalidates and
+> marks derived values null (Unknown / "-"), previewed live in the staged
+> tree — see **"Edit staling rules"** below; **Mass/Volume editing is the one
+> piece still awaiting a PHAST open-test**. Writer fixes (2026-07-11–12): staged
+> weather pointers resolve regardless of copy order, and two donor-less
+> studies keep distinct node ids. See [`HANDOFF.md`](HANDOFF.md) for
+> remaining backlog (import-and-rename, deep Model/Weather equality).
 
 ## Run
 
@@ -68,18 +80,30 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
 - [x] Streaming parser → node index, tree, references (`phast/psu.py`, ~20-30s /
       532 MB, **flat ~10-30 MB peak RAM regardless of file size** — handles >2 GB)
 - [x] Reference **closure** (`subtree ∪ transitive PS refs`) — "pick up hidden references"
-- [x] Cross-file **Compare**: right-click a Vessel/Source or Pure/Mixture row
-      → "Compare across files" → side-by-side window across all loaded files,
-      differing rows red, `— no match` where a file lacks the node. Identity
-      match by name (`find_material` / `find_model`, models prefer the
-      same-named Study). Compare semantics mirror the two views: a Mixture
-      compares on the **true user-entered values** in each file's own basis
-      (the Basis row flags a basis mismatch), with Basis / Frozen / Note rows;
-      a model compare includes its material's composition as **normalized
-      mole %** (`Material · <component>` rows — chemicals combined across the
-      compared files, deduplicated, A-Z, above `Material · Note`), matching
-      what the model uses. Identity only — the deep frozen-property equality
-      engine is still the writer milestone.
+- [x] Cross-file **Compare**: right-click a Vessel/Source, Pure/Mixture, or
+      **individual Weather** row → "Compare across files" → side-by-side
+      window across all loaded files, differing rows red, `— no match` where
+      a file lacks the node. Identity match by name (`find_material` /
+      `find_model` (models prefer the same-named Study) / `find_weather`).
+      Compare semantics mirror the views: a Mixture compares on the **true
+      user-entered values** in each file's own basis (the Basis row flags a
+      basis mismatch), with Basis / Frozen / Note rows; a model compare
+      includes its material's composition as **normalized mole %**
+      (`Material · <component>` rows — chemicals combined across the compared
+      files, deduplicated, A-Z, above `Material · Note`), matching what the
+      model uses; a Weather compares on its curated `weather_fields()`. Identity
+      only — the deep frozen-property equality engine is still the writer
+      milestone.
+- [x] **Status bar** (replaced the old transfer-set preview, which undercounted
+      via the `closure()` gap and is gone): one line at the bottom showing a
+      **determinate progress bar while a file parses or saves** (both run on a
+      worker thread — the window stays responsive; "Loading/Saving X.PSU —
+      n of t objects…". Load progress = nodes parsed vs the header's
+      `NodeCount`; save progress = graft blocks collected + blocks written,
+      via `psu.parse(progress=)` / `psu.write_psu(progress=)`), otherwise the
+      **staged-work summary** ("Staged: 2 models in 1 study · 3 materials ·
+      1 weather · 4 edits · 1 rename"), and the last save result ("Wrote
+      X.PSU — n warning(s)") until the next change.
 - [x] Read-only GUI (`gui.py`): multi-file columns (multi-select Open dialog;
       ◀ ▶ reorder, ✕ close per column); curated outline (Studies /
       Materials → Pures + Mixtures / Global Weathers / Parameters) with **item
@@ -87,7 +111,7 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       mixture's component count), Global Weathers, and the model's Material
       node; pures badged frozen (red) / unfrozen (green); models show
       **Input** + **Discharge** field views; sources labelled from-vessel vs
-      manual; transfer-set preview; hovering any cell **or column heading**
+      manual; hovering any cell **or column heading**
       whose column truncates its text pops a tooltip with the full value
       (`CellTip`, attached to every tree incl. the Compare/duel dialogs)
 - [x] **Reader/inspector complete** — all decodings sample-verified by the self-check
@@ -110,9 +134,11 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       containers**: copying a Study creates a named container row and stages
       each of its models into it individually (same-named studies merge;
       removing a container removes its staged models). Individually copied
-      models land in the generated **New Study** container by default, or —
-      via drag-and-drop — in **a specific study container** by dropping on it
-      (or anything inside it). **Linked materials travel automatically**
+      models land in the **study currently selected in the New File column**
+      (the container row, or any row inside it), or — via drag-and-drop — in
+      **a specific study container** by dropping on it (or anything inside it);
+      with neither, they fall back to the generated **New Study** container.
+      **Linked materials travel automatically**
       (name/GUID identity, not PS pointers): a model stages its
       `material_of()` streamType, a mixture its component pures, a study every
       model's material. Dedup by name per group / per study container;
@@ -163,17 +189,146 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       components). **Functionally verified in PHAST too**: transferred models
       from both sources *ran*, and rerun results matched the originating
       files; a forced material name conflict resolved through the duel dialog
-      persisted correctly in the saved PSU. v1 limits: foreign-file Parameters
-      are not transferred (warned); results nodes travel only when part of a
-      staged subtree.
-- [ ] **Edit staged objects** (next session): manually modify the New File's
-      objects before saving — needs a per-staged-item value-override layer that
-      `write_psu` applies when rewriting blocks (see HANDOFF)
-- [ ] **Excel export of the New File** (next session): stdlib-only constraint
-      applies — CSV is free; real `.xlsx` means hand-rolled zip+xml (doable) or
-      relaxing the no-dependency rule (decision pending)
-- [ ] **Writer — merge into existing file**; then import-and-rename (fresh
-      name + `guidHandle`) and results transfer — see [`HANDOFF.md`](HANDOFF.md)
+      persisted correctly in the saved PSU. v1 limit: foreign-file Parameters
+      are not transferred (warned). Saved results travel with their model as
+      part of the staged subtree — unless stripped as stale (see
+      "Stale-result handling" below and "Saved results" in the format docs).
+- [x] **Edit staged objects** (2026-07-10): right-click a field row on a staged
+      model or weather in the New File column → **"Edit…"** opens a typed modal
+      (numeric entry in the current unit system, enum dropdown for Direction /
+      Pasquill, multi-line text for Note; **Revert to source** drops the
+      override; **Enter = OK** in the edit/rename/bulk dialogs, except inside
+      a note's multi-line text). Editable: model Input **Pressure,
+      Temperature, Leak Size, Height, Direction**, the model's own **Note**
+      row (after the Bund section) + **Bund Area / Bund Height** — including on a
+      model copied **without** a bund: staging a Bund Area **adds a bund**
+      (the writer flips `Dike` → 1 and **inserts** the `DikeArea` attribute a
+      bund-less `LocationData` doesn't carry — structure pinned by
+      `Sample_Bund`'s Bund vs NoBund vessels and **PHAST-validated**; the
+      section header flips to Yes, **Bund Height auto-defaults to 0** as an
+      explicit staged edit — revertible/overridable — and unlocks for
+      editing once an area is staged), and
+      **every weather field**, **every field of a Source's discharge
+      segments** (see "Source discharge segments"), and — since 2026-07-11 —
+      a Vessel's **Mass / Volume** (editing one makes it the user-entered
+      basis; the other is staled to "Unknown" on save and the derived
+      discharge Duration nulled — see "Edit staling rules").
+      Deliberately not editable: Materials (Pures/Mixtures), Type/State, a
+      Source's Input Temperature/State (they mirror segment 1), and derived
+      rows (Eq. Bund Rad. re-derives from an edited Bund Area). Edits are stored **SI** on the
+      staged item and rendered blue-bold through the normal field views (unit
+      switches convert them like any value); `write_psu(edits=, new_notes=)`
+      applies them on both the verbatim and the graft path — state code → `7`
+      (user-specified), value rewritten in the file's own `%.15e` notation, a
+      Source's Temperature lands in `Dispersion.Temperatures[0]`, and a Note
+      added to an object that has none synthesizes the child `Notes` block
+      (shape + state codes pinned by `Sample_Notes.PSU`; `ChildIndex` = the
+      owner's child count). **Renaming**: right-click a staged Vessel/Source,
+      **Weather**, or a study container → **"Rename…"**, or just press
+      **F2** on the row (empty and same-group
+      duplicate names rejected; a row renamed away from its source name shows
+      blue-bold, renaming it back unmarks it). A model or weather rename
+      rewrites its `-XO` line via `write_psu(renames=)` on either path; a
+      study rename needs no writer change — the container label routes through
+      the existing graft-rename (the New Study mechanism). Materials are not
+      renameable (import-and-rename needs a fresh `guidHandle` — still
+      backlog). **PHAST-validated 2026-07-11** (in full): weather renames,
+      vessel/source renames, input value edits, bund addition, per-segment
+      Source edits, and added/edited Notes all resolved correctly in PHAST.
+- [x] **Organize + bulk edit the New File** (2026-07-11): staged
+      Vessels/Sources can be **drag-moved to a different study container**
+      inside the New File column (multi-selection drags together; edits and
+      renames travel; a name already staged in the target study blocks that
+      move — rename first; an emptied generated New Study disappears).
+      **Bulk edit**: multi-select staged models (Vessels + Sources mixed) or
+      staged weathers, right-click → Edit… → pick one field + one value,
+      applied to every selected object; objects the field doesn't resolve on
+      (Pressure on a Source, Bund Height with no bund/area) are skipped and
+      reported ("applied to N of M"). Bulk Bund Area on bund-less models
+      enables their bunds (auto height 0 each). Per-segment Source fields
+      stay single-object. Remove also works on a multi-selection.
+      **PHAST-validated 2026-07-11**: bulk weather property change, bulk
+      vessel/source change (bund), bund default 0 height, drag-move within
+      the New File, and segment property changes all resolved correctly.
+      **Multi-select is robust**: selecting a **Study container** edits all
+      its Vessel/Source subnodes, and a shift-click range that spans
+      container/other rows still resolves to the like objects (models or
+      weathers). When every selected object shares a value for the chosen
+      field, the bulk dialog **prefills that common value**, else it's blank.
+- [x] **More New-File actions** (2026-07-11): right-click the **Studies**
+      group → **"Add Study"** (names an empty container to organize models
+      into); **Delete** key = Remove (multi-selection aware); **F2** =
+      Rename, or **Edit** when the row isn't renameable (a field row); the
+      Note editor **word-wraps**. A header **"log"** checkbox writes a
+      `<name>.log` change log (staged counts + every edit as old → new,
+      rename, and result removal) next to the saved PSU.
+- [x] **Copy Study / double-click / Revert to Source** (2026-07-12,
+      **user-confirmed working**):
+      right-click a staged **study container** → **"Copy Study"** clones it
+      and all its models (edits, renames, and result/unfreeze flags travel)
+      into a new container, prompting for a unique name (default
+      `<name> (copy)`). **Double-clicking** a row opens **Edit** if it's an
+      editable field, else **Rename** if renameable (the inverse preference
+      of F2, which favors Rename); on any other row it falls through to the
+      normal expand/collapse. **"Revert to Source"** appears on any changed
+      row — a single edited field reverts just that field, and a section /
+      segment / staged-object / **study-container** row reverts every change
+      **at or below it** (edits, rename, and result/unfreeze flags), so a
+      whole model or study can be reset in one click.
+- [x] **Remove Results on demand** (2026-07-11): right-click a
+      **Vessel/Source** or a **Study** → "Remove Results" drops those models'
+      saved results explicitly (independent of edits; toggles back with
+      "Restore Results"); right-click a staged **weather** → "Remove Results"
+      drops, from **every** staged model, the result wrappers computed under
+      that weather case (`write_psu` gains per-weather stripping via the
+      wrapper's `Weather` pointer — see "Saved results"). Flagged objects show
+      the blue "edited" marker; the save dialog reports the model count.
+      **Per-weather removal PHAST-validated 2026-07-11**: removing a single
+      weather case's results saved and opened in PHAST with that case's data
+      correctly gone. (Explicit model/study full-removal shares the
+      already-validated strip output shape.)
+- [x] **Force a Pure to Unfrozen** (2026-07-11, **PHAST-validated**):
+      right-click a staged
+      **Pure** → **"Change to Unfrozen"** drops its saved material data on
+      save so PHAST fills the chemical from its own database (toggles back
+      with "Restore to Frozen"). Pures only; the option is offered only on a
+      Frozen-source Pure. On disk this is exactly the frozen-vs-unfrozen
+      difference (the registry component's `DataItem` children — see "Frozen
+      and identity vs. equality"); a chemical's registry data is shared by
+      name, so forcing it Unfrozen affects every material that uses it. The
+      Frozen/Unfrozen badges are capitalized, reading **"Pure — Frozen"**,
+      **"Pure — Unfrozen (PHAST Default)"** (source-unfrozen), and
+      **"Pure — Unfrozen (Forced)"** (forced via this action). **PHAST opened
+      a forced output and the chemical read correctly.**
+- [x] **Modified-marker propagation + CSV export** (2026-07-11): the
+      blue-bold "edited" marker propagates **up the New File tree** — an
+      edited field marks its Input/Bund/Discharge section row and the
+      specific Segment row, any edit or rename marks the staged object row,
+      and a modified/renamed model marks its **study container** (a Source's
+      segment-1 Temperature/State edits also mark Input, which mirrors them;
+      reverting the last change unmarks each level). **CSV…** button on the
+      New File column exports the staged content as
+      `Group, Object, Section, Field, Value, Edited` rows — renames as the
+      object names, edits applied, values in the current unit system,
+      mixture compositions included; written UTF-8-BOM so Excel opens the
+      °C/m² symbols directly. A real `.xlsx` remains deferred.
+- [x] **Edit staling — dependent values + result stripping** (2026-07-11;
+      scope refined per user decisions the same day; P/T/Leak Size/Height/
+      Bund paths **PHAST-validated**, Mass/Volume added after and PHAST-check
+      pending). An edit invalidates only what it actually touches: results
+      are stripped and derived values marked null in PHAST's own idiom, with
+      a live preview in the staged tree. The complete ruleset — which edit
+      strips which results, which dependents go stale, and how "Unknown"
+      vs "-" is chosen — is in **"Edit staling rules"** below (pinned by
+      `Sample_NullVesselSource`). Mass/Volume are now editable (Vessels); a
+      plain copy strips and stales **nothing**.
+- [ ] **Real `.xlsx` export** (deferred; CSV shipped 2026-07-11): stdlib-only
+      constraint applies — hand-rolled zip+xml (doable) or relaxing the
+      no-dependency rule (decision pending; CSV covers the Excel need for now)
+- [ ] **Import-and-rename** a material (fresh unique name + `guidHandle`;
+      PHAST enforces unique material names) — see [`HANDOFF.md`](HANDOFF.md).
+      (Merging into an existing file is achievable today: load both files,
+      stage from each into one New File, and save.)
 
 ### Model fields: Vessel vs Source
 
@@ -196,10 +351,10 @@ apply (Sources have no Pressure / Volume / Leak Size).
 | Leak Size | `Discharge.HoleDiameter` | — |
 | Height | `DischargeParameters.Elevation` | same |
 | Direction | `Building.Direction` (enum) | same |
-| Note | child `Notes` object's `SA` text (`-` if none) | same |
 
-A user note lives in a child `Notes` node (`-A SA Notes` string array); `_note()`
-reads it. It's the last Input field on a Vessel/Source, and the mixture's own note
+A user note lives in a child `Notes` node (`-A SA Notes` string array);
+`_note()` reads it. In the GUI it is the model's **own Note row after the
+Bund section** (not an Input field; `-` if none), and the mixture's own note
 is appended as the last row of the Material node (after the last component).
 
 Each model also expands to a **Bund** section (`model_bund()`): the section row
@@ -208,8 +363,23 @@ shows Bund Area (`LocationData.DikeArea`, stored m² — the attribute only exis
 once a bund is set), Bund Height (the model's `PoolVapnParameters.BundHeight`),
 and **Eq. Bund Rad.** — *not stored*: the radius of the circle with the bund's
 area, √(area/π), labelled "(derived)". All three show `-` when No. Area honours
-the units dropdown (m² / ft²); heights use the large length unit. Confirmed
-against `Sample_Bund.PSU`.
+the units dropdown (m² / ft²); heights use the large length unit. Bund Area is
+deliberately **not bolded** even though it's user-entered (user call, 2026-07-12);
+Bund Height keeps the bold/green state styling.
+
+On-disk bund structure, pinned by `Sample_Bund.PSU`'s Bund vs NoBund vessels
+(the two `LocationData` blocks differ by exactly one attribute) and
+**PHAST-validated** for writing:
+
+| Attribute | Bund | NoBund |
+|---|---|---|
+| `LocationData` · `IS Dike` | `1` (state 7) | `0` (state 7) |
+| `LocationData` · `DS DikeArea` | value (state 7) | **absent** |
+| `PoolVapnParameters` · `DS BundHeight` | value (state 7) | `0` (state 6, default) |
+
+So **adding a bund** on save = substitute `Dike` → 1, **insert** `DikeArea`
+(state 7), and set `BundHeight` (state 7; the GUI auto-stages 0 when
+enabling).
 
 `Mass` and `Volume` are **both stored**, but only one is the user's input (state
 `7`, shown **bold**); PHAST computes the other from it (state `1`). `Building`
@@ -230,10 +400,34 @@ Sources: usually present):
 
 | Field | Vessel (`DischargeResults`) | Source (`Dispersion`) |
 |---|---|---|
-| Release Rate | `AvgMassFlows` | `ReleaseRates[0]` |
-| Discharge Velocity | `AvgFinalVelocities` | `Velocities[0]` |
-| Liquid Fraction | `AvgLiquidFractions` | `LiquidFractions[0]` |
-| Duration of Discharge | `AvgReleaseDurations` | `Durations[0]` |
+| Release Rate | `AvgMassFlows` | `ReleaseRates[k]` |
+| Discharge Velocity | `AvgFinalVelocities` | `Velocities[k]` |
+| Liquid Fraction | `AvgLiquidFractions` | `LiquidFractions[k]` |
+| Duration of Discharge | `AvgReleaseDurations` | `Durations[k]` |
+
+**Source discharge segments.** A Source's `Dispersion` arrays are
+index-aligned, **one element per discharge segment** — usually one or two,
+uncapped (ground truth: big-file Source `010-009\PCA` under `1-Horizontal
+Impingement` has `ReleaseRates` [44.66, 20.0]; `Temperatures`, `PhaseCodes`,
+`Velocities`, `Durations`, `LiquidFractions` etc. are all n=2 there). In the
+GUI a Source's **Discharge** node shows the segment count in the Type column
+and expands to one **Segment k** row per segment (`source_segments()`), each
+expanding — in PHAST's own segment-table order — to **State**
+(`PhaseCodes[k]`), **Release Rate**, **Discharge Velocity**, **Temperature**
+(`Temperatures[k]` — PHAST's "Final Temperature", shown as just
+"Temperature"), **Liquid Fraction**, and **Duration of Discharge**; a
+Vessel's Discharge stays flat (it only stores averages). Cross-file compare lists a Source's
+discharge rows per-segment (`Discharge · Segment k · …`). The Input
+section's Temperature/State **mirror segment 1** (shown when
+present/available, `-` otherwise) and are not directly editable on a Source
+— **all six segment fields are editable per segment** in the New File column
+(edit keys `Segment N · <field>`; the writer substitutes the single array
+element, `write_psu` edits value form `{attr: {element: value}}`;
+**PHAST-validated 2026-07-11**), and a
+segment-1 edit shows through on the Input mirror. `model_discharge()`
+likewise = segment 1 of the four discharge fields. Segments survive the
+writer verbatim/structurally — asserted by the self-check (graft of the
+two-segment source into `Sample_EmptyStudy`, incl. a segment-2-only edit).
 
 Enum decodings (unknown codes shown as `code <n>`):
 
@@ -256,9 +450,29 @@ units dropdown.
 
 **Vessel-generated vs manual Source** (`is_linked_source()`): a source generated
 from a vessel has `Dispersion.UseBurstPressure == 1` with a stored `BurstPressure`
-(= the origin vessel's release pressure); a manual source has neither. There is
-**no explicit pointer to the origin vessel** — you can tell *that* it came from a
-vessel, not *which*, and it may be a static snapshot rather than a live link.
+(= the origin vessel's release pressure); a manual source has neither.
+
+A vessel-generated Source is a **one-time copy (a static snapshot), not a link**
+— verified against `Sample_LinkedSource.PSU` vs `Sample_Source.PSU` down to the
+string level:
+
+- **No `PS` pointer** from anywhere in the Source's subtree targets a Vessel node
+  (checked in both the linked and manual samples).
+- **No shared vessel-identity GUID.** The only string identifier common to the
+  Vessel and the Source is the *material* GUID (`StreamGuid` / `Dispersion
+  .GuidToTrack`), and only because both use the same material — the Vessel itself
+  carries no `guidHandle` for a Source to reference. `MaterialToTrack` is an
+  internal material-database index (differs across unrelated files), not a link.
+- The whole distinction lives in the Source's own `Dispersion`: `UseBurstPressure`
+  `1` vs `0`, and `BurstPressure` / `ReleasePressure` **present** (linked) vs
+  **absent** (manual).
+- It is provably a captured value, not a live one: the snapshot `BurstPressure`
+  (`8.963184375e5`) is *close to but not identical* to the origin vessel's
+  `Discharge.Pressure` (`8.963184360e5`) — a live reference would read the exact
+  same number.
+
+So you can tell **that** a Source came from a vessel, but not **which** one, and
+editing the origin vessel later does not update the Source.
 
 ### Sample files (ground-truth fixtures)
 
@@ -273,7 +487,7 @@ self-check asserts against them when present:
 | `Sample_Direction` | Building.Direction → Horizontal / Horizontal Impingement |
 | `Sample_States-Phases` | PhaseCode(s) → Vapor / Liquid / 2-Phase (Vessel + Source) |
 | `Sample_Heights` | Elevation state 6 = default (1 m) vs 7 = user-set |
-| `Sample_LinkedSource` / `Sample_Source` | vessel-generated vs manual source |
+| `Sample_LinkedSource` / `Sample_Source` | vessel-generated vs manual source — and the proof that a vessel-generated source is a one-time snapshot, not a link (no PS pointer, no shared vessel GUID; see "Vessel-generated vs manual Source") |
 | `Sample_PressureAndTemperatureOptions` | Saturated Liquid (P/T) + Ambient Pressure |
 | `Sample_MoleMassBasis` | a mole- and a mass-based mixture (no basis flag on disk) |
 | `Sample_Notes` | note on a Vessel/Source and on a mixture |
@@ -281,12 +495,136 @@ self-check asserts against them when present:
 | `Sample_Bund` | bund = `LocationData.Dike`; area `LocationData.DikeArea` (only present once set); height model's `PoolVapnParameters.BundHeight` (vessels 'Bund' 123 m²/0.5 m vs 'NoBund') |
 | `Sample_EmptyStudy` | a fresh PHAST file: empty study = `Project` + `Local Parameters` only; **zero** streamTypes/registry components (a material-less file is legitimate); 3 default weathers. Writer self-check grafts a full study + materials into it cross-file |
 | `Sample_EmptyStudyNoWeather` | a PHAST-saved file with an **empty `WeatherFolder`** — a zero-weather file is legitimate, matching the writer's output when no weathers are staged |
+| `Sample_SavedResults` | one vessel, run + saved: 8 `Success` wrappers (one per calc × weather) holding every `*Results` node |
+| `Sample_NoSavedResults` | the same file, one change (Temperature), saved **without re-running**: zero wrappers — PHAST deletes results on change (RunState unchanged — not the signal); also shows PHAST renumbering node ids and refreshing the stream's state-1 cache on save |
+| `Sample_NullVesselSource` | a freshly created, never-run Vessel + user-defined Source — pins PHAST's null/stale idiom: unset scalars **absent** (vessel P/T/VolumeInventory), `-9.95e+36` sentinel at state 1 in unpopulated DS values, placeholder phase codes at state 1 (every real model stores them at 7). Wired to the self-check; the GUI shows Input-side staleness as **"Unknown"**, Discharge-tree staleness as **"-"** (see "Edit staling rules") |
 
 Molecular weights come from `phast/mw_table.json`, a snapshot of the PHAST
 material database export `matls.xpu` (git-ignored). The self-check also asserts
 the six ground-truth mixtures above and the `009-017` "sums to 78%" flag.
 
-### Material / mixture / weather linkage (matters for merge)
+### Edit staling rules (which edits invalidate what)
+
+Editing a model's independent input invalidates the values PHAST derived
+from it. PHAST's own behavior is to **delete** what an input change makes
+stale (results outright, dependent caches recomputed on load) — our writer
+mimics it, scoped to exactly what each edit touches (user decisions
+2026-07-11, all but Mass/Volume PHAST-validated). Two coupled effects:
+**dependent-value staling** (a stored value is marked null so it can't be
+read as real) and **result stripping** (saved-result wrappers dropped).
+
+The full ruleset for a **Vessel** edit:
+
+| Edited field | Saved results | Dependent values marked stale | Discharge tree |
+|---|---|---|---|
+| **Pressure** or **Temperature** | **all** stripped | **State** → Unknown; the **computed** one of Mass/Volume (whichever isn't the user-entered basis) → Unknown | all rows → `-` (its result holder is stripped) |
+| **Leak Size** | **all** stripped | none | all rows → `-` (holder stripped) |
+| **Mass** or **Volume** | **non-discharge only** (discharge results kept) | the **other** of Mass/Volume → Unknown (the edited one becomes the user-entered basis, bold) | **Duration of Discharge** → `-`; the other discharge rows keep their values |
+| **Height**, **Direction**, **Bund Area/Height** (incl. adding a bund) | **non-discharge only** | none | unchanged (discharge results kept) |
+| **Note**, **rename** | none | none | unchanged |
+| explicit **Remove Results** (model/study) | **all** stripped | none | all rows → `-` |
+
+For a **Source**, any non-Note edit (segment fields, bund) strips **all**
+results — its `Dispersion` segment arrays *are* the input data, so nothing
+is a derived dependent (they're kept as edited). A value-edited **staged
+weather** strips, from every staged model, only the wrappers computed under
+**that weather case** (per-weather strip; same as its explicit "Remove
+Results"). "Non-discharge only" uses the `NON_DISCHARGE` strip spec — every
+wrapper except the ones carrying a `DischargeResults` payload
+(`is_discharge_wrapper()`), because the discharge calculation depends only
+on Pressure/Temperature/inventory/Leak Size.
+
+**On-disk staling idiom** (pinned by `Sample_NullVesselSource`, a freshly
+created never-run model): a stale **DS** scalar is written state `1` with
+PHAST's null sentinel `-9.95e+36`; a stale **DA** array (e.g. the discharge
+`AvgReleaseDurations` after a Mass/Volume edit) is state `1` with every
+element the sentinel; a stale **phase** enum keeps its integer value but at
+state `1` (the null sample's placeholder shape — every real model stores
+phase codes at state 7). `write_psu` applies these via the `psu.STALE`
+sentinel passed in `edits`; `_apply_edits` handles the scalar, array, and
+kept-value-at-state-1 forms.
+
+**Display convention** (user call): **Input-side** staleness reads
+**"Unknown"** (State, a staled Mass/Volume, any sentinel/state-1 value in
+the Input view); **Discharge-tree** staleness reads **"-"**, like an absent
+value. Both the parser (`_fmt_field` / `model_inputs`) and the staged tree
+apply this, so a file saved here and reopened here never shows a stale
+number as real.
+
+**Live preview before save.** The GUI stages all of the above in
+`save_new`, but the staged New File tree (and the CSV export) also
+**preview** it immediately via `NewFileColumn._staled` + `_overlay`: the
+moment you edit Pressure on a staged Vessel with results, its Discharge rows
+blank to "-" and State/computed-Mass-or-Volume read "Unknown"; reverting the
+edit restores them. `_staled` is the single source of truth for which
+labels an edit invalidates, mirroring `save_new`'s writer-side staling.
+
+### Saved results (Success/NoResult wrappers)
+
+A model's saved results live **only** under wrapper children of the
+Vessel/Source with class **`Success`** (calc produced results) or
+**`NoResult`** (calc ran, nothing to report) — verified across all 537
+big-file models; nothing result-like exists anywhere else in a file. One
+wrapper per **calculation × weather**, named `"<Calculation> <Weather>
+Results"` (Pipe/Orifice = discharge, Dispersion (+ pool vaporization),
+Safeti Dispersion (+ flammable-cloud history), Jet Fire, Early/Late Pool
+Fire, Linked Radiation, Late Explosion, Flash Fire, Concentration-Distance,
+Toxic); payload classes all end in `*Results`. Each wrapper carries real PS
+pointers to the **Weather**, **ParameterSet** and **MaterialSet** it was
+computed under, plus `Info`/`Warnings` text, and its **name embeds the
+weather name** (`"Jet Fire Summer Day Results"`). `result_wrappers(ws, model)`
+lists them; `wrapper_weather(ws, wrapper)` returns its weather name.
+
+**Renaming a weather carries through to its results.** The wrapper's
+`Weather` PS pointer already follows a renamed weather node automatically,
+but the embedded name would go stale — so `write_psu` rewrites every affected
+wrapper's name (`"Jet Fire <old> Results"` → `"Jet Fire <new> Results"`) for
+wrappers whose `Weather` points at the renamed weather, across all staged
+models. Verified on both the kept-verbatim and graft paths, and
+**PHAST-validated 2026-07-11**: a copied study with results and its weathers,
+one weather renamed, saved and opened in PHAST with the results viewable
+under the renamed case.
+
+**Staleness (pinned by `Sample_SavedResults` vs `Sample_NoSavedResults`
+— the same file run+saved, then one change saved without re-running):
+PHAST deletes the wrappers outright when an input changes.** It never
+writes stale results, and `RunState` is NOT the signal (identical on the
+model in both files) — wrapper presence is. The only other diff: internal
+state-1 caches (the material `stream`'s pressure/temperature) were
+recomputed.
+
+The writer mimics this: `write_psu(strip_results=…)` leaves flagged models'
+wrapper subtrees behind (kept-verbatim and graft paths both). `strip_results`
+is either an iterable of `(id(ws), model_id)` keys (drop **all** of that
+model's wrappers) or a dict `{key: spec}` where `spec` is `True` or a set
+holding **weather names** (drop only wrappers computed under those weathers,
+matched via each wrapper's `Weather` PS pointer — `wrapper_weather()`)
+and/or **`NON_DISCHARGE`** (drop every wrapper *except* the discharge ones —
+identified by a `DischargeResults` payload, `is_discharge_wrapper()`). On
+Save…, the GUI applies the scoped rules (user decision 2026-07-11): a
+Vessel's **P/T/Leak Size** edit full-strips (the discharge calc itself is
+invalid); a **Height/Direction/Bund**-only edit strips `NON_DISCHARGE`
+(discharge results stay valid); a Source full-strips on any non-Note edit;
+a **value-edited staged weather** per-weather-strips just that case across
+every model — exactly like the weather's explicit **"Remove Results"**; an
+explicitly flagged model ("Remove Results") full-strips. Notes and renames
+never strip. The save dialog reports how many models were affected.
+Unedited, unflagged models keep their results verbatim — PHAST-validated
+previously (transferred models re-ran to matching results).
+
+**Alignment verified against PHAST's own output (2026-07-11):** editing the
+`Sample_SavedResults` vessel's Temperature in our GUI and saving
+(`SaveStripCheck.PSU`) produced a file structurally identical to PHAST's own
+modify-and-save (`Sample_NoSavedResults`) — same 279 nodes, zero node-set
+differences, three benign attribute diffs: the (differently) entered
+temperature itself, and the material `stream`'s state-1 P/T cache, which
+PHAST refreshed and we carry verbatim. That cache gap is demonstrably
+harmless: `Sample_SavedResults` itself stored the same out-of-sync cache
+(1 atm/293 K vs the vessel's 8.96 bar/299 K) and PHAST ran it to full
+results — the cache is recomputed on use. (PHAST also renumbered ~80% of
+node ids on its save; we keep source ids — both self-consistent.)
+
+### Material / mixture / weather linkage
 
 Materials, mixtures, phases, and weathers are **not** linked by `PS` node-id
 pointers — they carry none. They link by **string identity**: `guidHandle`
@@ -398,6 +736,15 @@ git-ignored — only the extracted table is committed).
   `Sample_Unfrozen.PSU`. (Note: `Property`/`Method` nodes and `RunState` are
   *not* the freeze signal — that was a wrong early guess. `RunState` is a
   separate calc-state enum: 5=calculated, 6/9/10/13=modified/not-run/etc.)
+  The GUI shows each Pure as **Frozen** (red) or **Unfrozen** (green). The
+  frozen-vs-unfrozen difference is *exactly* those `DataItem` children and
+  nothing else — verified byte-for-byte against the sample pair (Frozen PROPANE
+  = 95 DataItems, Unfrozen = 0; the component node's own attributes and the
+  whole `streamType` subtree are identical). So **"force to Unfrozen"** on a
+  staged Pure (right-click → "Change to Unfrozen"; see the New-File features)
+  just drops those DataItems on write — `write_psu(unfreeze={names})` — and the
+  chemical falls back to the destination install's database, the exact shape
+  of a natively-unfrozen chemical.
 - So an unfrozen material with a matching name is *not* safe to assume identical
   — it resolves to whatever the target install's defaults are. The GUI now flags
   each pure as frozen / unfrozen for this reason.
@@ -435,8 +782,23 @@ git-ignored — only the extracted table is committed).
   The self-check asserts the sample pair's only diff is
   `PROPANE · laminarBurningVelocity`, and that Molar vs Mass Basis mixtures
   produce `property criticalTemperature` notes.
+- **Method differences are conflicts only when the material carries frozen
+  data on both sides.** `Method` → `SelectedMethod` is a per-material choice,
+  but when both materials are **fully unfrozen** (`_all_unfrozen`) the chemical
+  resolves entirely to the destination install's database, so method (and
+  property) differences are install/version artifacts → they go to `notes`,
+  and the staging dedup (`App._collision`) drops those notes so two unfrozen
+  same-composition materials **dedup silently, no duel**. This was prompted by
+  the two large MPC files: their unfrozen *Ethanes* were flagged different, but
+  the difference is only *which housekeeping nodes each PHAST save recorded* —
+  file A stores 95 `Method` nodes / 0 `Property` values, file B stores 83 / 19,
+  and **every method the two share has an identical `SelectedMethod`** (zero
+  genuine disagreements). So there is **no intended distinction between two
+  same-named unfrozen materials** — they are the same chemical; only the save
+  metadata differs. Composition and frozen-coefficient differences stay
+  conflicts regardless.
 
-### Writer mechanics (v1 shipped; merge-into-existing still open)
+### Writer mechanics
 
 - Round-trip proved byte-faithful enough: PHAST re-opens `write_psu` output,
   runs the transferred models, and reproduces their source-file results
@@ -444,12 +806,43 @@ git-ignored — only the extracted table is committed).
   fresh PHAST open-test.
 - Node `id`s are global; `write_psu` keeps template-sourced blocks verbatim
   (ids untouched) and grafts cross-file blocks with fresh ids + full `PS`
-  remap. GUID/CAS strings are copied as-is. **Merge into an existing file**
-  reuses this machinery with the target as an unstripped template plus a
-  staged-vs-target dedup pass — still open.
-- **`closure()` gap** (display/preview only): it follows only `PS` pointers,
-  missing the GUID/CAS material graph — the transfer-set *preview* undercounts.
-  The writer itself is unaffected: staging carries materials and registry
-  components explicitly.
-- Results nodes (`*Results`, `Success`, history) travel only inside staged
-  subtrees; deliberate results transfer is a later task.
+  remap. GUID/CAS strings are copied as-is. Merging content from several
+  files is done by loading them all and staging from each into one New File
+  (the writer already handles cross-file grafts, id/PS remap, and
+  (class,name) extern matching) — no separate merge path is needed.
+- **Pointers that leave a graft resolve by `(class, name)`** through the
+  `extern` index, which covers **both** kept template nodes **and** grafted
+  nodes (grafted mapped to their new ids; kept wins a name tie). Indexing the
+  grafted half matters for result wrappers: a grafted model's `Weather`
+  pointer resolves to a staged weather even when that weather came from a
+  *different source file* than the model (so it was grafted, not kept). Before
+  grafts were indexed, that produced `unresolved pointer to Weather` warnings
+  that appeared to depend on **copy order** — because the order flips which
+  file becomes the template, and with it whether a staged weather is kept
+  (indexed) or grafted (was not). Fixed 2026-07-11; regression-tested.
+- **Each graft carries its own id map** (`g["map"]`), not one shared per
+  source workspace. The same source subtree can be grafted **twice** — two
+  donor-less studies (a renamed New Study + an Add-Study container) both
+  clone the template's first Project for scaffolding — and a shared map let
+  the second clone's new ids overwrite the first's, emitting duplicate node
+  ids and orphaning the first study's models (the study opened empty in
+  PHAST and vanished on reopen here). Now each graft emits its own ids and
+  resolves internal pointers against its own map; the shared per-ws map
+  keeps the *first* graft's mapping for cross-graft pointers. Fixed
+  2026-07-11; regression-tested (two generated studies each grafting a
+  model → distinct Projects, both keep their models).
+- **`closure()` gap** (informational only): it follows only `PS` pointers,
+  missing the GUID/CAS material graph, so it undercounts what a model needs.
+  The GUI's old transfer-set preview built on it was removed for this reason
+  (replaced by the status bar's staged summary — the writer's actual input);
+  the writer itself is unaffected: staging carries materials and registry
+  components explicitly. `closure()` remains in psu.py (self-check demo).
+- Saved results (the `Success`/`NoResult` wrapper subtrees — see "Saved
+  results") travel with their model and re-run to matching values
+  (PHAST-validated); models whose calculation inputs were edited get them
+  stripped automatically, mirroring PHAST's own delete-on-change.
+- **PHAST reassigns node ids on its own saves** (225 of 279 changed between
+  `Sample_SavedResults` and `Sample_NoSavedResults` — same objects, new
+  ids); our writer instead keeps template/source ids verbatim. Both are
+  self-consistent: ids are internal bookkeeping, the tree is defined by
+  Parent/PS pointers.

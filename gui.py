@@ -1,14 +1,21 @@
-"""Minimal GUI to browse PHAST (*.PSU) workspaces and preview a transfer set.
+"""Minimal GUI to browse PHAST (*.PSU) workspaces and assemble a New File.
 
 Load one or more files, each shown as its own tree column; a "New File" column
 stages copied objects (rendered exactly like their source, reading from the
-source workspace) for the writer milestone. Writing to disk is not built yet.
+source workspace), lets model/weather fields be edited (right-click "Edit…"),
+and saves via psu.write_psu (the Save… button). A status bar shows load
+progress (files parse on a worker thread) and the staged-work summary.
 
 Stdlib only (tkinter). Run:  python gui.py [file1.PSU file2.PSU ...]
 """
 from __future__ import annotations
+import csv
+import math
+import os
 import sys
+import threading
 from collections import Counter
+from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, font as tkfont
 
@@ -26,6 +33,8 @@ FRIENDLY = {
 # A model's expandable field sections: iid prefix -> field builder.
 SECTION_FN = {"IN": psu.model_inputs, "DG": psu.model_discharge,
               "BD": lambda ws, n, units: psu.model_bund(ws, n, units)[1]}
+# The Discharge section's field labels — stale ones render "-" (see _staled).
+DISCHARGE_LABELS = {lab for lab, *_ in psu._DISCHARGE_FIELDS}
 
 
 class CellTip:
@@ -184,6 +193,97 @@ class DragCopy:
                 self.app.copy_to_new(self.col, i, target)
 
 
+class DragMove:
+    """Drag a staged Vessel/Source row (multi-selection drags together) onto
+    another study container IN the New File column to MOVE it there. Same
+    arming rules as DragCopy; drops outside a study container are no-ops; a
+    name already staged in the target study blocks that move (rename first —
+    no silent replace). Edits/renames travel with the moved item."""
+
+    ARM_PX = 6
+
+    def __init__(self, col: "NewFileColumn"):
+        self.col = col
+        self.press = None
+        self.sel0 = ()
+        self.ids = ()
+        self.ghost = None
+        t = col.tree
+        t.bind("<ButtonPress-1>", self._press, add="+")
+        t.bind("<B1-Motion>", self._motion, add="+")
+        t.bind("<ButtonRelease-1>", self._release, add="+")
+
+    def _movable(self, iid):
+        s = next((s for s in self.col.staged if s["iid"] == iid), None)
+        return s if s is not None and s["group"] in self.col.containers else None
+
+    def _press(self, e):
+        iid = self.col.tree.identify_row(e.y)
+        self.press = (e.x_root, e.y_root, iid) if iid else None
+        self.sel0 = self.col.tree.selection() if iid else ()
+
+    def _motion(self, e):
+        if self.press is None:
+            return None
+        if self.ghost is None:
+            x0, y0, iid = self.press
+            if abs(e.x_root - x0) + abs(e.y_root - y0) < self.ARM_PX:
+                return None
+            ids = self.sel0 if iid in self.sel0 else (iid,)
+            self.ids = tuple(i for i in ids if self._movable(i) is not None)
+            if not self.ids:
+                self.press = None
+                return None
+            if len(self.ids) > 1:
+                self.col.tree.selection_set(self.ids)
+            text = (self.col.tree.item(self.ids[0], "text") if len(self.ids) == 1
+                    else f"{len(self.ids)} models")
+            self.ghost = tw = tk.Toplevel(self.col)
+            tw.wm_overrideredirect(True)
+            tk.Label(tw, text=f"⇄ {text}", background="#fef3e0",
+                     relief="solid", borderwidth=1).pack()
+        self.ghost.wm_geometry(f"+{e.x_root + 12}+{e.y_root + 12}")
+        return "break"
+
+    def _on_col(self, e) -> bool:
+        w = self.col.tree.winfo_containing(e.x_root, e.y_root)
+        while w is not None:
+            if w is self.col:
+                return True
+            w = w.master
+        return False
+
+    def _target(self, e):
+        row = self.col.tree.identify_row(e.y_root - self.col.tree.winfo_rooty())
+        while row:
+            if row in self.col.containers:
+                return row
+            row = self.col.tree.parent(row)
+        return None
+
+    def _release(self, e):
+        armed, ids = self.ghost is not None, self.ids
+        if self.ghost is not None:
+            self.ghost.destroy()
+        self.ghost, self.press, self.ids = None, None, ()
+        if not (armed and self._on_col(e)):
+            return
+        target = self._target(e)
+        if target is None:
+            return
+        blocked = []
+        for i in ids:
+            s = self._movable(i)
+            if s is not None and s["group"] != target \
+                    and not self.col.move_staged(s, target):
+                blocked.append(s["label"])
+        if blocked:
+            messagebox.showinfo(
+                "Move to study",
+                "Already staged in the target study (rename first): "
+                + ", ".join(blocked))
+
+
 class TreeColumn(ttk.Frame):
     """Tree machinery shared by FileColumn and NewFileColumn: curated-row
     insertion and lazy expansion (psu.outline Views on top, raw containment
@@ -203,6 +303,7 @@ class TreeColumn(ttk.Frame):
         self.units = units
         self.views: dict[str, psu.View] = {}   # iid -> View, for curated rows
         self._vc = 0
+        self._seg = None   # segment index while inserting a Segment's fields
 
     def _build_tree(self, selectmode="extended"):
         self.tree = ttk.Treeview(self, columns=[c[0] for c in self.COLUMNS],
@@ -221,6 +322,8 @@ class TreeColumn(ttk.Frame):
         _bold = tkfont.nametofont("TkDefaultFont").copy()
         _bold.configure(weight="bold")
         self.tree.tag_configure("input", font=_bold)
+        # blue bold = a staged edit pending in the New File column
+        self.tree.tag_configure("edited", foreground="#0b5394", font=_bold)
         vsb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -238,6 +341,10 @@ class TreeColumn(ttk.Frame):
     def _enter(self, iid: str):
         pass
 
+    def _edited_value(self, label: str) -> str | None:
+        """Staged-edit overlay for a field row; NewFileColumn overrides it."""
+        return None
+
     # --- inserting rows ---
     def _new_iid(self) -> str:
         self._vc += 1
@@ -253,7 +360,7 @@ class TreeColumn(ttk.Frame):
         type_text = KIND_LABEL.get(view.kind, view.kind)
         vals, tags = None, ()
         if view.frozen is not None:  # a pure material
-            type_text = "Pure — frozen" if view.frozen else "Pure — unfrozen (uses defaults)"
+            type_text = "Pure — Frozen" if view.frozen else "Pure — Unfrozen (PHAST Default)"
             tags = ("frozen",) if view.frozen else ("unfrozen",)
         elif view.kind == "mixture" and view.real_id is not None:
             type_text = psu.material_rows(self.ws, self.ws.nodes[view.real_id])[0]  # basis
@@ -290,11 +397,16 @@ class TreeColumn(ttk.Frame):
 
     def _insert_weather(self, parent: str, node):
         for j, fld in enumerate(psu.weather_fields(self.ws, node, self.units)):
+            ev = self._edited_value(fld.label)
             self.tree.insert(parent, "end", iid=f"{parent}.w{j}", text=fld.label,
-                             values=(fld.value,))
+                             values=(ev if ev is not None else fld.value,),
+                             tags=("edited",) if ev is not None else ())
 
     def _insert_fields(self, parent: str, fields, model_id=None):
         for j, fld in enumerate(fields):
+            ev = self._edited_value(fld.label)
+            if ev is not None:
+                fld = fld._replace(value=ev, state="edited")
             if fld.label == "Material" and model_id is not None:
                 mat = self._mk(f"MAT{model_id}")
                 tags = ("check",) if "sums to" in fld.value else ()
@@ -314,6 +426,33 @@ class TreeColumn(ttk.Frame):
                 self.tree.insert(parent, "end", iid=f"{parent}.{j}", text=fld.label,
                                  values=(fld.value,), tags=(fld.state,) if fld.state else ())
 
+    def _after_sections(self):
+        """Hook: section/segment rows were just created for the current
+        namespace; NewFileColumn re-applies its modified markers."""
+
+    def _fill_section(self, iid: str, pref: str, node):
+        """Populate an IN/DG/BD section. A Source's Discharge holds one
+        expandable row per discharge segment (Dispersion arrays are
+        index-aligned per segment); everything else is flat fields."""
+        if pref == "DG" and node.cls == "Source":
+            for k in range(len(psu.source_segments(self.ws, node))):
+                sid = self._mk(f"SG{node.id}.{k}")
+                self.tree.insert(iid, "end", iid=sid, text=f"Segment {k + 1}",
+                                 values=("",))
+                self.tree.insert(sid, "end", iid=sid + ".__", text="…")
+            self._after_sections()
+            return
+        self._insert_fields(iid, SECTION_FN[pref](self.ws, node, self.units),
+                            model_id=node.id if pref == "IN" else None)
+
+    def _fill_segment(self, iid: str, node, k: int):
+        """Populate one discharge Segment row (fields incl. its Temperature/
+        State); _seg gives the staged-edit overlay its segment context."""
+        segs = psu.source_segments(self.ws, node, self.units)
+        self._seg = k
+        self._insert_fields(iid, segs[k] if k < len(segs) else [])
+        self._seg = None
+
     def _expand(self, _event):
         iid = self.tree.focus()
         kids = self.tree.get_children(iid)
@@ -330,11 +469,15 @@ class TreeColumn(ttk.Frame):
                 vals = ("", r[1], r[2]) if len(r) == 3 else (r[1],)
                 self.tree.insert(iid, "end", iid=f"{iid}.{k}", text=r[0], values=vals)
             return
+        # A discharge segment row under a Source's Discharge section.
+        if body[:2] == "SG":
+            mid, _, kk = body[2:].partition(".")
+            if mid.isdigit() and kk.isdigit():
+                self._fill_segment(iid, self.ws.nodes[int(mid)], int(kk))
+                return
         # Field sections under a model: IN = Input, DG = Discharge, BD = Bund.
         if body[:2] in SECTION_FN and body[2:].isdigit():
-            node = self.ws.nodes[int(body[2:])]
-            self._insert_fields(iid, SECTION_FN[body[:2]](self.ws, node, self.units),
-                                model_id=int(body[2:]) if body[:2] == "IN" else None)
+            self._fill_section(iid, body[:2], self.ws.nodes[int(body[2:])])
             return
         view = self.views.get(iid)
         if view is not None and view.children is not None:
@@ -365,14 +508,24 @@ class TreeColumn(ttk.Frame):
             self._insert_weather(iid, node)
             return
         # A Vessel/Source expands to Input + Discharge + Bund sections, not raw
-        # children; the Bund row resolves Yes/No in the Type column.
+        # children; the Bund row resolves Yes/No, the Discharge row a Source's
+        # segment count, in the Type column.
         if node is not None and node.cls in ("Vessel", "Source"):
             bund = "Yes" if psu.model_bund(self.ws, node)[0] else "No"
-            for pref, label, val in (("IN", "Input", ""), ("DG", "Discharge", ""),
+            nseg = len(psu.source_segments(self.ws, node))
+            dgv = f"{nseg} segment{'s' if nseg != 1 else ''}" if nseg else ""
+            for pref, label, val in (("IN", "Input", ""), ("DG", "Discharge", dgv),
                                      ("BD", "Bund", bund)):
                 sid = self._mk(f"{pref}{real_id}")
                 self.tree.insert(iid, "end", iid=sid, text=label, values=(val,))
                 self.tree.insert(sid, "end", iid=sid + ".__", text="…")
+            # the user note is its own row after Bund (not an Input field)
+            ev = self._edited_value("Note")
+            self.tree.insert(iid, "end", iid=self._mk(f"NT{real_id}"), text="Note",
+                             values=(ev if ev is not None
+                                     else psu.note(self.ws, node) or "-",),
+                             tags=("edited",) if ev is not None else ())
+            self._after_sections()
             return
         # A Study shows its models A-Z, without the Local Parameters node.
         if node is not None and node.cls == "Project":
@@ -389,18 +542,27 @@ class TreeColumn(ttk.Frame):
 
     def rerender(self):
         """Rebuild any already-open Input/Discharge sections (after a units or
-        material-database change). Material nodes collapse and refresh on reopen."""
+        material-database change). Material nodes and a Source's discharge
+        Segments collapse and refresh on reopen."""
         for iid in list(self._walk()):
+            if not self.tree.exists(iid):   # removed by an earlier rebuild
+                continue                     # (e.g. Segment rows under Discharge)
             kids = self.tree.get_children(iid)
             if not (kids and not kids[0].endswith(".__")):   # only expanded sections
                 continue
             self._enter(iid)
             body = self._body(iid)
             if body[:2] in SECTION_FN and body[2:].isdigit():
-                self.tree.delete(*kids)
                 node = self.ws.nodes[int(body[2:])]
-                self._insert_fields(iid, SECTION_FN[body[:2]](self.ws, node, self.units),
-                                    model_id=int(body[2:]) if body[:2] == "IN" else None)
+                if body[:2] == "DG" and node.cls == "Source":
+                    continue   # static Segment rows; each rebuilds itself below
+                self.tree.delete(*kids)
+                self._fill_section(iid, body[:2], node)
+            elif body[:2] == "SG":
+                mid, _, kk = body[2:].partition(".")
+                if mid.isdigit() and kk.isdigit():
+                    self.tree.delete(*kids)
+                    self._fill_segment(iid, self.ws.nodes[int(mid)], int(kk))
             elif body.isdigit() and self.ws is not None \
                     and self.ws.nodes.get(int(body), None) \
                     and self.ws.nodes[int(body)].cls == "Weather":
@@ -419,11 +581,10 @@ class FileColumn(TreeColumn):
     below those we fall back to the raw containment tree.
     """
 
-    def __init__(self, master, ws: psu.Workspace, on_select, units,
+    def __init__(self, master, ws: psu.Workspace, units,
                  on_close=None, on_move=None, on_compare=None, on_copy=None):
         super().__init__(master, units)
         self.ws = ws
-        self.on_select = on_select
 
         hdr = ttk.Frame(self)
         hdr.pack(fill="x")
@@ -438,7 +599,6 @@ class FileColumn(TreeColumn):
             ttk.Button(hdr, text="◀", width=2,
                        command=lambda: on_move(self, -1)).pack(side="right")
         self._build_tree()
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
         if on_compare or on_copy:   # right-click a row -> context menu
             self._cmp_key = None
             self._copy_iids = ()
@@ -456,14 +616,17 @@ class FileColumn(TreeColumn):
             self._insert_view("", v)
 
     def compare_key(self, iid):
-        """('material', name) or ('model', (name, study)) if this row is a
-        comparable node (Pure/Mixture view or Vessel/Source), else None."""
+        """('material', name) / ('model', (name, study)) / ('weather', name) if
+        this row is a comparable node (Pure/Mixture view, Vessel/Source, or
+        Weather), else None."""
         v = self.views.get(iid)
         if v is not None and v.kind in ("mixture", "pure"):
             return ("material", v.label)
         if iid.isdigit() and self.ws.nodes[int(iid)].cls in ("Vessel", "Source"):
             n = self.ws.nodes[int(iid)]
             return ("model", (n.name, psu.study_of(self.ws, n)))
+        if iid.isdigit() and self.ws.nodes[int(iid)].cls == "Weather":
+            return ("weather", self.ws.nodes[int(iid)].name)
         return None
 
     def copy_key(self, iid):
@@ -512,16 +675,6 @@ class FileColumn(TreeColumn):
         finally:
             self._menu.grab_release()
 
-    def selected_ids(self) -> list[int]:
-        out: list[int] = []
-        for i in self.tree.selection():
-            if i in self.views:
-                out.extend(self.views[i].ids)
-            elif i.isdigit():          # a real node row (field rows "f.." are skipped)
-                out.append(int(i))
-        return out
-
-
 class NewFileColumn(TreeColumn):
     """Staging area for a file to be written: fixed top-level groups (Studies /
     Materials → Pures + Mixtures / Global Weathers / Parameters), filled via
@@ -531,17 +684,21 @@ class NewFileColumn(TreeColumn):
     expansion), reading from the source workspace — each staged item's rows are
     namespaced "k|..." so several sources coexist in one tree. Copied models
     live under a generated "New Study" group node. `staged` (group / label /
-    source ws / ids) is the writer's future input — nothing hits disk yet.
-    Right-click a staged row to remove it."""
+    source ws / ids / optional per-field edits) is the writer's input.
+    Right-click a staged row to remove it; right-click a model Input/Bund or
+    weather field row to edit its value (stored SI on the staged item, shown
+    blue bold, applied by write_psu on save)."""
 
     COLUMNS = TreeColumn.COLUMNS + (("src", "From", 120, False),)
     GROUPS = ("Studies", "Materials", "Global Weathers", "Parameters")
 
-    def __init__(self, master, units, on_close, on_save=None):
+    def __init__(self, master, units, on_close, on_save=None, on_change=None):
         super().__init__(master, units)
+        self.on_change = on_change or (lambda: None)   # staging/edit changes
         self.staged: list[dict] = []
         self.containers: dict[str, dict] = {}   # study-container iid -> meta
         self._src: dict[int, psu.Workspace] = {}   # namespace k -> source ws
+        self._ns: dict[int, dict] = {}             # namespace k -> staged item
         self._k = 0     # staged-item counter
         self._sc = 0    # study-container counter
         self._cur = 0   # namespace in effect while inserting/expanding
@@ -554,7 +711,11 @@ class NewFileColumn(TreeColumn):
         if on_save:
             ttk.Button(hdr, text="Save…",
                        command=lambda: on_save(self)).pack(side="right")
-        self._build_tree(selectmode="browse")
+        ttk.Button(hdr, text="CSV…",
+                   command=self.export_csv).pack(side="right")
+        self.save_log = tk.BooleanVar(value=False)   # write a .log on save
+        ttk.Checkbutton(hdr, text="log", variable=self.save_log).pack(side="right")
+        self._build_tree()   # extended selection: bulk edit / move / remove
         # everything starts collapsed and stays as the user toggles it; staging
         # never opens a row (new rows are inserted closed)
         for g in self.GROUPS:
@@ -563,8 +724,27 @@ class NewFileColumn(TreeColumn):
             self.tree.insert("Materials", "end", iid=g, text=f"{g} (0)")
         self.tree.item("Materials", text="Materials")
         self._menu = tk.Menu(self, tearoff=0)
-        self._menu.add_command(label="Remove", command=self._remove)
+        for label, cmd in (("Add Study", self._add_study_dialog),
+                           ("Copy Study", self._copy_study),
+                           ("Edit…", self._edit), ("Rename…", self._rename),
+                           ("Revert to Source", self._revert),
+                           ("Change to Unfrozen", self._toggle_unfreeze),
+                           ("Remove Results", self._toggle_results),
+                           ("Remove", self._remove)):
+            self._menu.add_command(label=label, command=cmd)
+        self._edit_ctx = None      # (staged item, its node, field label)
+        self._rename_ctx = None    # ("container", iid) | ("staged", item)
+        self._bulk_ctx = None      # [staged items] for a multi-selection edit
+        self._results_ctx = None   # ("models"|"weathers", [items]) for results
+        self._unfreeze_ctx = None  # [staged Pure items] (frozen-source) to force
+        self._add_study_ok = False
+        self._copy_study_ctx = None   # a study container iid to clone
+        self._revert_ctx = None       # revert plan for the right-clicked row
         self.tree.bind("<Button-3>", self._popup)
+        self.tree.bind("<F2>", self._f2)         # keyboard rename / edit
+        self.tree.bind("<Double-1>", self._double)   # dbl-click = Edit or Rename
+        self.tree.bind("<Delete>", self._delete_key)   # Delete = Remove
+        self._dragmove = DragMove(self)   # drag models between study containers
 
     # --- iid namespacing: staged item k prefixes all its rows "k|..." ---
     def _mk(self, body: str) -> str:
@@ -579,6 +759,158 @@ class NewFileColumn(TreeColumn):
         if sep and head.isdigit():
             self._cur = int(head)
             self.ws = self._src[self._cur]
+
+    def _edited_value(self, label: str) -> str | None:
+        s = self._ns.get(self._cur)
+        return None if s is None else self._overlay(s, label, self._seg)
+
+    def _overlay(self, s: dict, label: str, seg=None) -> str | None:
+        """The staged-edit display value for one field of a staged object, or
+        None when unedited — drives both the tree rendering (via
+        _edited_value) and the CSV export. `seg` = discharge-segment index
+        (edit key becomes "Segment N · <label>"); a Source's Input
+        Temperature/State inherit segment 1 (incl. its edits); Eq. Bund Rad.
+        isn't stored, so it re-derives from an edited Bund Area."""
+        edits = s.get("edits") or {}
+        node = s["ws"].nodes[s["ids"][0]]
+        if seg is not None:                           # inside a Segment node
+            label = f"Segment {seg + 1} · {label}"
+        elif node.cls == "Source" and label in ("Temperature", "State"):
+            label = f"Segment 1 · {label}"            # Input mirrors segment 1
+        elif label == "Eq. Bund Rad." and "Bund Area" in edits:
+            conv, ul = self.units["height"]
+            r = math.sqrt(edits["Bund Area"] / math.pi)
+            return f"{conv(r):.4g} {ul} (derived)"
+        if label not in edits:
+            # preview the save-time dependent staling (see save_new) already
+            # in the staged tree (and the CSV), not just after save+reopen:
+            # Input-side staleness reads "Unknown"; a stale Discharge value
+            # reads "-" like an absent one (user call)
+            if node.cls == "Vessel" and seg is None \
+                    and label in self._staled(s):
+                return "-" if label in DISCHARGE_LABELS else "Unknown"
+            return None
+        spec = psu.edit_spec(s["ws"], node, label)
+        if spec is None:
+            return None
+        return psu.edit_display(edits[label], spec[2], self.units)
+
+    @staticmethod
+    def _staled(s: dict) -> set:
+        """Display labels a staged Vessel's edits invalidate (mirrors
+        save_new's dependent staling + result stripping): P/T -> State + the
+        computed one of Mass/Volume; an edited Mass/Volume -> the other one
+        + the derived discharge Duration; P/T/Leak Size (or an explicit
+        Remove Results) -> the whole Discharge section (its wrappers are
+        stripped on save). Models without saved results have no Discharge
+        data to go stale."""
+        labs = set(s.get("edits") or {})
+        out = set()
+        node = s["ws"].nodes[s["ids"][0]]
+        has_res = bool(psu.result_wrappers(s["ws"], node))
+        mv_edit = labs & {"Mass", "Volume"}
+        if mv_edit:
+            out |= {"Mass", "Volume"} - mv_edit
+            if has_res:
+                out.add("Duration of Discharge")
+        if has_res and (s.get("strip_results")
+                        or labs & {"Pressure", "Temperature", "Leak Size"}):
+            out |= DISCHARGE_LABELS
+        if {"Pressure", "Temperature"} & labs:
+            out.add("State")
+            if not mv_edit:
+                disc = psu._child(s["ws"], node.id, "Discharge")
+                for lab, a in (("Mass", "Inventory"),
+                               ("Volume", "VolumeInventory")):
+                    if disc is not None and disc.aflags.get(a) != "7":
+                        out.add(lab)
+        return out
+
+    # --- "modified" marker propagation (blue bold up the tree) ---
+    def _modified(self, s: dict) -> bool:
+        return bool(s.get("edits")) or s.get("strip_results") \
+            or s.get("strip_results_weather") or s.get("unfreeze") \
+            or s["label"] != s["ws"].nodes[s["ids"][0]].name
+
+    def _pure_badge(self, s: dict) -> tuple[str, tuple]:
+        """(Type-column text, tags) for a staged Pure — reflecting a forced
+        Unfrozen override (blue 'edited'), else its source Frozen/Unfrozen."""
+        node = s["ws"].nodes[s["ids"][0]]
+        if s.get("unfreeze"):
+            return ("Pure — Unfrozen (Forced)", ("edited",))
+        if node.name in psu.frozen_chemicals(s["ws"]):
+            return ("Pure — Frozen", ("frozen",))
+        return ("Pure — Unfrozen (PHAST Default)", ("unfrozen",))
+
+    def _refresh_pure(self, s: dict):
+        self.tree.set(s["iid"], "cls", self._pure_badge(s)[0])
+        self.tree.item(s["iid"], tags=self._pure_badge(s)[1])
+
+    def _edit_sections(self, s: dict) -> tuple[set, set]:
+        """(section prefixes, segment indices) carrying edits. A Source's
+        segment-1 Temperature/State edits also mark Input (which mirrors
+        them); bund fields mark BD; everything else is an Input field."""
+        node = s["ws"].nodes[s["ids"][0]]
+        secs, segs = set(), set()
+        for label in (s.get("edits") or {}):
+            if label.startswith("Segment "):
+                secs.add("DG")
+                num, _, rest = label[len("Segment "):].partition(" · ")
+                if num.isdigit():
+                    segs.add(int(num) - 1)
+                if num == "1" and rest in ("Temperature", "State") \
+                        and node.cls == "Source":
+                    secs.add("IN")
+            elif label in ("Bund Area", "Bund Height"):
+                secs.add("BD")
+            elif label == "Note" and node.cls in ("Vessel", "Source"):
+                pass   # its own top-level row (NT), refreshed in _refresh_marks
+            else:
+                secs.add("IN")
+        return secs, segs
+
+    def _after_sections(self):
+        s = self._ns.get(self._cur)
+        if s is not None:
+            self._refresh_marks(s)
+
+    def _refresh_marks(self, s: dict):
+        """Propagate the modified marker up: edits mark their section/segment
+        rows, any edit or rename marks the staged root, and a modified model
+        marks its study container."""
+        node = s["ws"].nodes[s["ids"][0]]
+        self.tree.item(s["iid"], tags=("edited",) if self._modified(s) else ())
+        if node.cls in ("Vessel", "Source"):
+            k = s["iid"].partition("|")[0]
+            secs, segs = self._edit_sections(s)
+            for pref in ("IN", "DG", "BD"):
+                iid = f"{k}|{pref}{node.id}"
+                if self.tree.exists(iid):
+                    self.tree.item(iid, tags=("edited",) if pref in secs else ())
+            dg = f"{k}|DG{node.id}"
+            if self.tree.exists(dg):
+                for kid in self.tree.get_children(dg):
+                    n = self._body(kid).rpartition(".")[2]
+                    if n.isdigit():
+                        self.tree.item(kid, tags=("edited",)
+                                       if int(n) in segs else ())
+            nt = f"{k}|NT{node.id}"
+            if self.tree.exists(nt):   # the model's own Note row after Bund
+                ov = self._overlay(s, "Note")
+                self.tree.set(nt, "cls", ov if ov is not None
+                              else psu.note(s["ws"], node) or "-")
+                self.tree.item(nt, tags=("edited",) if ov is not None else ())
+        self._mark_container(s["group"])
+
+    def _mark_container(self, iid: str):
+        c = self.containers.get(iid)
+        if c is None or not self.tree.exists(iid):
+            return
+        src = (c["ws"].nodes[c["ids"][0]].name
+               if c["ws"] is not None and c["ids"] else "New Study")
+        mod = c["label"] != src or any(self._modified(s) for s in self.staged
+                                       if s["group"] == iid)
+        self.tree.item(iid, tags=("edited",) if mod else ())
 
     # --- staging ---
     def find_staged(self, group, label) -> dict | None:
@@ -596,8 +928,10 @@ class NewFileColumn(TreeColumn):
         self.ws = ws
         iid = insert_fn(group)
         self.tree.set(iid, "src", fname)
-        self.staged.append({"group": group, "label": label, "ws": ws,
-                            "ids": list(ids), "iid": iid, "src": fname})
+        s = {"group": group, "label": label, "ws": ws,
+             "ids": list(ids), "iid": iid, "src": fname}
+        self.staged.append(s)
+        self._ns[self._k] = s
         self._recount(group)
         self._sort_group(group)
         return True
@@ -641,6 +975,147 @@ class NewFileColumn(TreeColumn):
         self._sort_group("Studies")
         return iid
 
+    def add_empty_study(self, name: str) -> str | None:
+        """A new, empty, user-named study container (right-click Add Study).
+        None if the name is blank or already a container."""
+        name = name.strip()
+        if not name or any(c["label"].lower() == name.lower()
+                           for c in self.containers.values()):
+            return None
+        self._sc += 1
+        iid = f"study{self._sc}"
+        self.tree.insert("Studies", "end", iid=iid, text=name, values=("Study",))
+        self.containers[iid] = {"label": name, "ws": None, "ids": [], "src": ""}
+        self._recount("Studies")
+        self._sort_group("Studies")
+        return iid
+
+    def _clone_staged(self, s: dict, group: str):
+        """Stage a fresh copy of an already-staged Vessel/Source under another
+        container, carrying its edits, rename, and result/unfreeze flags — the
+        model side of Copy Study."""
+        self._k += 1
+        self._cur = self._k
+        ws = s["ws"]
+        self._src[self._k] = ws
+        self.ws = ws
+        node = ws.nodes[s["ids"][0]]
+        iid = self._insert_real(group, node.id)
+        self.tree.set(iid, "src", s["src"])
+        clone = {"group": group, "label": s["label"], "ws": ws,
+                 "ids": list(s["ids"]), "iid": iid, "src": s["src"]}
+        if s.get("edits"):
+            clone["edits"] = dict(s["edits"])   # values are immutable scalars
+        for flag in ("strip_results", "strip_results_weather", "unfreeze"):
+            if s.get(flag):
+                clone[flag] = s[flag]
+        self.staged.append(clone)
+        self._ns[self._k] = clone
+        self._recount(group)
+        self._sort_group(group)
+        self._refresh_marks(clone)
+
+    def copy_study(self, src_iid: str, name: str) -> str | None:
+        """Clone a study container and every model in it into a NEW container
+        with a unique name; edits/renames/flags on each model travel. None if
+        the source isn't a container or the name is blank/taken."""
+        if src_iid not in self.containers:
+            return None
+        new_iid = self.add_empty_study(name)   # validates uniqueness
+        if new_iid is None:
+            return None
+        for s in sorted((s for s in self.staged if s["group"] == src_iid),
+                        key=lambda s: s["label"].lower()):
+            self._clone_staged(s, new_iid)
+        self._mark_container(new_iid)
+        self.on_change()
+        return new_iid
+
+    def _copy_study(self):
+        """Prompt for a unique name and clone the right-clicked study."""
+        src = self._copy_study_ctx
+        if src is None:
+            return
+        base = self.containers[src]["label"]
+        suggest = f"{base} (copy)"
+        n = 2
+        while any(c["label"].lower() == suggest.lower()
+                  for c in self.containers.values()):
+            suggest = f"{base} (copy {n})"
+            n += 1
+        self._name_prompt("Copy Study", "New study name", suggest,
+                          lambda name: self.copy_study(src, name) is not None,
+                          "empty or already a study")
+
+    def _name_prompt(self, title, label, initial, apply, err_reason):
+        """A modal single-field name entry; `apply(name)` returns True on
+        success. Shared by Add Study / Copy Study."""
+        win = tk.Toplevel(self)
+        win.title(title)
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=label).grid(row=0, column=0, padx=(0, 8))
+        var = tk.StringVar(value=initial)
+        ent = ttk.Entry(frm, textvariable=var, width=32)
+        ent.grid(row=0, column=1)
+        bar = ttk.Frame(frm)
+        bar.grid(row=1, column=0, columnspan=2, pady=(10, 0))
+
+        def ok():
+            if not apply(var.get()):
+                messagebox.showerror(title, f"Cannot use {var.get().strip()!r}"
+                                     f" — {err_reason}.", parent=win)
+                return
+            win.destroy()
+        ttk.Button(bar, text="OK", command=ok).pack(side="left", padx=4)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        win.bind("<Return>", lambda e: ok())
+        ent.focus_set()
+        ent.select_range(0, "end")
+        win.grab_set()
+        win.wait_window()
+
+    def _add_study_dialog(self):
+        """Prompt for a name and create an empty study container."""
+        if not self._add_study_ok:
+            return
+        self._name_prompt("Add Study", "Study name", "New Study",
+                          lambda name: self.add_empty_study(name) is not None,
+                          "empty or already a study")
+
+    def move_staged(self, s: dict, target: str) -> bool:
+        """Move a staged Vessel/Source into another study container (its
+        edits/rename travel — only the grouping changes). False when target
+        isn't a different container or already stages that name."""
+        old = s["group"]
+        if target not in self.containers or old == target \
+                or old not in self.containers:
+            return False
+        if self.find_staged(target, s["label"]) is not None:
+            return False
+        s["group"] = target
+        self.tree.move(s["iid"], target, "end")
+        self._sort_group(target)
+        if old == "newstudy" and not self.tree.get_children("newstudy"):
+            self.remove_container("newstudy")   # emptied generated study
+        else:
+            self._mark_container(old)
+        self._refresh_marks(s)
+        self.on_change()
+        return True
+
+    def selected_study(self) -> str | None:
+        """The study container currently selected in this column (the container
+        row itself, or whatever row is inside one), else None — a right-click
+        copy of a Vessel/Source lands here when no drop target is given."""
+        for iid in self.tree.selection():
+            row = iid
+            while row:
+                if row in self.containers:
+                    return row
+                row = self.tree.parent(row)
+        return None
+
     def default_study(self) -> str:
         """The generated study container models land in when no target study is
         given (the source's own study grouping is not copied)."""
@@ -656,30 +1131,833 @@ class NewFileColumn(TreeColumn):
     def _recount(self, group):
         base = self.tree.item(group, "text").rsplit(" (", 1)[0]
         self.tree.item(group, text=f"{base} ({len(self.tree.get_children(group))})")
+        self.on_change()   # every stage/remove passes through here
+
+    def _resolve_models(self, sel) -> list[dict]:
+        """The staged Vessel/Source items a selection names: study containers
+        expand to every model inside them; direct model rows included too.
+        Deduped, order-stable — the basis for study-level and multi bulk edit
+        and result removal (items 5/6)."""
+        byiid = {s["iid"]: s for s in self.staged}
+        out, seen = [], set()
+        for i in sel:
+            for s in ([s for s in self.staged if s["group"] == i]
+                      if i in self.containers
+                      else [byiid[i]] if i in byiid
+                      and byiid[i]["group"] in self.containers else []):
+                if id(s) not in seen:
+                    seen.add(id(s))
+                    out.append(s)
+        return out
+
+    def _results_target(self, sel, models, wxs):
+        """('weathers', items) when the selection is staged weather(s) — their
+        results are removed file-wide by weather case; ('models', items) for
+        staged models/studies that have (or already dropped) saved results;
+        else None."""
+        if wxs and not models:
+            return ("weathers", wxs)
+        mods = [s for s in models
+                if s.get("strip_results")
+                or psu.result_wrappers(s["ws"], s["ws"].nodes[s["ids"][0]])]
+        return ("models", mods) if mods else None
+
+    def _compute_ctx(self, iid):
+        """Populate _bulk_ctx / _edit_ctx / _rename_ctx / _results_ctx /
+        _add_study_ok for the current selection (shared by right-click + F2)."""
+        sel = self.tree.selection()
+        if iid and iid not in sel:
+            sel = (iid,)
+        byiid = {s["iid"]: s for s in self.staged}
+        containers_sel = [i for i in sel if i in self.containers]
+        models = self._resolve_models(sel)
+        wxs = [byiid[i] for i in sel if i in byiid
+               and byiid[i]["group"] == "Global Weathers"]
+        if models and wxs:                       # mixed kinds -> no bulk
+            self._bulk_ctx = None
+        elif models and (containers_sel or len(models) >= 2):
+            self._bulk_ctx = models              # study-level or 2+ models
+        elif len(wxs) >= 2:
+            self._bulk_ctx = wxs
+        else:
+            self._bulk_ctx = None
+        self._edit_ctx = self._edit_target(iid) if self._bulk_ctx is None else None
+        self._rename_ctx = self._rename_target(iid)
+        self._results_ctx = self._results_target(sel, models, wxs)
+        # force-Unfrozen: staged Pures whose source is Frozen (or already forced)
+        pures = [byiid[i] for i in sel if i in byiid and byiid[i]["group"] == "Pures"]
+        forceable = [s for s in pures if s.get("unfreeze")
+                     or s["ws"].nodes[s["ids"][0]].name
+                     in psu.frozen_chemicals(s["ws"])]
+        self._unfreeze_ctx = forceable or None
+        self._add_study_ok = iid == "Studies"
+        self._copy_study_ctx = iid if iid in self.containers else None
+        self._revert_ctx = self._revert_plan(iid)
 
     def _popup(self, event):
         iid = self.tree.identify_row(event.y)
-        if iid not in self.containers \
-                and not any(s["iid"] == iid for s in self.staged):
+        if not iid:
             return
-        self.tree.selection_set(iid)
-        self.tree.focus(iid)
+        if iid not in self.tree.selection():   # keep a multi-selection intact
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+        self._compute_ctx(iid)
+        editable = self._edit_ctx is not None or self._bulk_ctx is not None
+        removable = iid in self.containers \
+            or any(s["iid"] == iid for s in self.staged)
+        res_label = "Remove Results"
+        if self._results_ctx is not None:
+            kind, items = self._results_ctx
+            flag = "strip_results_weather" if kind == "weathers" else "strip_results"
+            if all(s.get(flag) for s in items):
+                res_label = "Restore Results"
+        frz_label = ("Restore to Frozen"
+                     if self._unfreeze_ctx and all(s.get("unfreeze")
+                                                   for s in self._unfreeze_ctx)
+                     else "Change to Unfrozen")
+        # 0 Add Study | 1 Copy Study | 2 Edit… | 3 Rename… |
+        # 4 Revert to Source | 5 Change/Restore Frozen |
+        # 6 Remove/Restore Results | 7 Remove
+        states = (self._add_study_ok, self._copy_study_ctx is not None,
+                  editable, self._rename_ctx is not None,
+                  self._revert_ctx is not None,
+                  self._unfreeze_ctx is not None,
+                  self._results_ctx is not None, removable)
+        if not any(states):
+            return
+        for i, ok in enumerate(states):
+            self._menu.entryconfig(i, state="normal" if ok else "disabled")
+        self._menu.entryconfig(5, label=frz_label)
+        self._menu.entryconfig(6, label=res_label)
         try:
             self._menu.tk_popup(event.x_root, event.y_root)
         finally:
             self._menu.grab_release()
 
-    def _remove(self):
-        iid = self.tree.focus()
-        if iid in self.containers:
-            self.remove_container(iid)
+    def _delete_key(self, _event):
+        self._remove()
+
+    def _toggle_results(self):
+        """Flag/unflag saved-result removal for the resolved target (applied by
+        write_psu on save). Models: drop all their wrappers. Weathers: drop
+        every staged model's wrappers computed under that weather case."""
+        if self._results_ctx is None:
             return
+        kind, items = self._results_ctx
+        flag = "strip_results_weather" if kind == "weathers" else "strip_results"
+        on = not all(s.get(flag) for s in items)
+        for s in items:
+            s[flag] = on
+            self._refresh_marks(s)
+        self.on_change()
+
+    def _toggle_unfreeze(self):
+        """Force staged Pure(s) to Unfrozen (drop their saved material data so
+        PHAST uses its database) — or restore to Frozen. Applied on save via
+        write_psu(unfreeze=). Pures only."""
+        if self._unfreeze_ctx is None:
+            return
+        on = not all(s.get("unfreeze") for s in self._unfreeze_ctx)
+        for s in self._unfreeze_ctx:
+            s["unfreeze"] = on
+            self._refresh_pure(s)
+        self.on_change()
+
+    # --- staged edits (right-click "Edit…" on a field row) ---
+    def _edit_target(self, iid) -> tuple | None:
+        """(staged item, its node, field label) when iid is an editable field
+        row: directly inside a staged model's Input/Bund section, or directly
+        under a staged weather. Materials are deliberately not editable."""
+        byiid = {s["iid"]: s for s in self.staged}
+        top = self.tree.parent(iid)   # a field row is never the staged root
+        while top and top not in byiid:
+            top = self.tree.parent(top)
+        if not top:
+            return None
+        s = byiid[top]
+        node = s["ws"].nodes[s["ids"][0]]
+        label = self.tree.item(iid, "text")
+        if node.cls == "Weather":
+            ok = self.tree.parent(iid) == top
+        elif node.cls in ("Vessel", "Source"):
+            pb = self._body(self.tree.parent(iid))
+            if pb[:2] == "SG":                 # a field inside a Segment node
+                mid, _, kk = pb[2:].partition(".")
+                ok = mid.isdigit() and kk.isdigit()
+                if ok:
+                    label = f"Segment {int(kk) + 1} · {label}"
+            elif self.tree.parent(iid) == top:
+                ok = True   # the model's own Note row (section rows fail the
+            else:           # edit_spec lookup below by label anyway)
+                ok = pb[:2] in ("IN", "BD") and pb[2:].isdigit()
+        else:
+            return None
+        if not ok or not self._can_edit(s, node, label):
+            return None
+        return (s, node, label)
+
+    def _can_edit(self, s: dict, node, label: str) -> bool:
+        """Whether a field resolves on this staged object — shared by the
+        single-row Edit target and bulk apply. Adding a bund starts with its
+        area; height follows once one is staged."""
+        if psu.edit_spec(s["ws"], node, label) is None:
+            return False
+        if label == "Bund Height" and not psu.model_bund(s["ws"], node)[0] \
+                and "Bund Area" not in (s.get("edits") or {}):
+            return False
+        return True
+
+    def bulk_apply(self, items, label: str, value) -> tuple[int, list[str]]:
+        """Apply one staged edit to many objects; (applied count, skipped
+        labels). Objects the field doesn't resolve on are skipped — e.g.
+        Pressure on a Source, Bund Height with no bund/area."""
+        done, skipped = 0, []
+        for s in items:
+            node = s["ws"].nodes[s["ids"][0]]
+            if self._can_edit(s, node, label):
+                self._set_edit(s, label, value)
+                done += 1
+            else:
+                skipped.append(s["label"])
+        return done, skipped
+
+    def _current_value(self, s: dict, label: str):
+        """(kind, value) of a field on one staged object right now — its staged
+        edit if any, else the source stored value (SI float / enum int / note
+        str). None when the field doesn't resolve on this object."""
+        node = s["ws"].nodes[s["ids"][0]]
+        spec = psu.edit_spec(s["ws"], node, label)
+        if spec is None:
+            return None
+        target, attr, kind, elem = spec
+        edits = s.get("edits") or {}
+        if label in edits:
+            return (kind, edits[label])
+        if kind == "note":
+            return (kind, psu.note(s["ws"], node))
+        raw = (target.arrays[attr][elem] if elem is not None
+               else target.attrs.get(attr))
+        if raw is None:
+            return None
+        return (kind, int(float(raw)) if kind in psu.EDIT_ENUMS else float(raw))
+
+    def _common_value(self, items, label):
+        """The shared current value across items (for prefilling a bulk edit),
+        or None when they differ or the field doesn't resolve on all of them
+        (item 9: show the common value, else leave blank)."""
+        vals = [self._current_value(s, label) for s in items]
+        if any(v is None for v in vals):
+            return None
+        kind, first = vals[0]
+        for _, v in vals[1:]:
+            same = (math.isclose(v, first, rel_tol=1e-9, abs_tol=1e-12)
+                    if isinstance(v, float) else v == first)
+            if not same:
+                return None
+        return first
+
+    def _bulk_edit(self, items):
+        """Modal bulk editor: one field + one value for every selected staged
+        object of the same kind (models or weathers). Prefills the field's
+        common value when all objects share it, else blank. Segment fields are
+        single-object only (segment counts vary per Source)."""
+        node0 = items[0]["ws"].nodes[items[0]["ids"][0]]
+        table = psu.WEATHER_EDITS if node0.cls == "Weather" else psu.MODEL_EDITS
+        win = tk.Toplevel(self)
+        win.title(f"Bulk edit — {len(items)} objects")
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Field").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        fvar = tk.StringVar(value=next(iter(table)))
+        fbox = ttk.Combobox(frm, textvariable=fvar, state="readonly",
+                            values=list(table), width=26)
+        fbox.grid(row=0, column=1, sticky="w")
+        ttk.Label(frm, text="Value").grid(row=1, column=0, sticky="nw",
+                                          padx=(0, 8), pady=(6, 0))
+        val_frm = ttk.Frame(frm)
+        val_frm.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        state = {"var": None, "txt": None, "kind": None}
+
+        def build_value(_event=None):
+            for child in val_frm.winfo_children():
+                child.destroy()
+            label = fvar.get()
+            kind = table[label][2]
+            common = self._common_value(items, label)   # shared value or None
+            state.update(kind=kind, var=None, txt=None)
+            if kind in psu.EDIT_ENUMS:
+                state["var"] = tk.StringVar(
+                    value="" if common is None
+                    else psu.edit_display(common, kind, self.units))
+                ttk.Combobox(val_frm, textvariable=state["var"],
+                             state="readonly", width=24,
+                             values=list(psu.EDIT_ENUMS[kind].values())
+                             ).pack(side="left")
+            elif kind == "note":
+                state["txt"] = tk.Text(val_frm, width=40, height=3, wrap="word")
+                if common:
+                    state["txt"].insert("1.0", common)
+                state["txt"].pack(side="left")
+            else:
+                state["var"] = tk.StringVar(
+                    value="" if common is None
+                    else psu.edit_entry(common, kind, self.units)[0])
+                ttk.Entry(val_frm, textvariable=state["var"], width=16,
+                          justify="right").pack(side="left")
+                ttk.Label(val_frm, text=psu.edit_entry(0.0, kind, self.units)[1]
+                          ).pack(side="left", padx=(4, 0))
+        fbox.bind("<<ComboboxSelected>>", build_value)
+        build_value()
+        bar = ttk.Frame(frm)
+        bar.grid(row=2, column=0, columnspan=2, pady=(10, 0))
+
+        def ok():
+            label = fvar.get()
+            try:
+                v = (state["txt"].get("1.0", "end").rstrip("\n")
+                     if state["kind"] == "note"
+                     else psu.edit_to_si(state["var"].get(), state["kind"],
+                                         self.units))
+            except ValueError:
+                messagebox.showerror("Bulk edit",
+                                     f"Not a valid value: {state['var'].get()!r}",
+                                     parent=win)
+                return
+            win.destroy()
+            done, skipped = self.bulk_apply(items, label, v)
+            if skipped:
+                messagebox.showinfo(
+                    "Bulk edit", f"Applied to {done} of {done + len(skipped)} "
+                    "objects. Not applicable to: " + ", ".join(skipped))
+        ttk.Button(bar, text="OK", command=ok).pack(side="left", padx=4)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        # Enter = OK, unless typing in a note's multi-line text field
+        win.bind("<Return>", lambda e: None if state["kind"] == "note"
+                 and win.focus_get() is state["txt"] else ok())
+        win.grab_set()
+        win.wait_window()
+
+    # --- staged renames (right-click "Rename…" or F2 on a renameable row) ---
+    def _rename_target(self, iid):
+        """("container", iid) | ("staged", item) when iid is renameable: a
+        study container, a Vessel/Source staged inside one, or a staged
+        Weather; else None."""
+        if iid in self.containers:
+            return ("container", iid)
         s = next((s for s in self.staged if s["iid"] == iid), None)
-        if s is not None:
-            group = self.tree.parent(s["iid"])
-            self.remove_staged(s)
-            if group == "newstudy" and not self.tree.get_children(group):
-                self.remove_container(group)   # emptied generated study vanishes
+        if s is not None and (s["group"] in self.containers
+                              or s["group"] == "Global Weathers"):
+            return ("staged", s)
+        return None
+
+    def _f2(self, _event):
+        """F2 renames if the row is renameable, else opens Edit (item 3)."""
+        iid = self.tree.focus()
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        self._compute_ctx(iid)
+        if self._rename_ctx is not None:
+            self._rename()
+        elif self._edit_ctx is not None or self._bulk_ctx is not None:
+            self._edit()
+
+    def _double(self, event):
+        """Double-click opens Edit if the row is editable, else Rename — the
+        inverse preference of F2 (per user: default to Edit). Falls through to
+        the default expand/collapse when the row is neither."""
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        self._compute_ctx(iid)
+        if self._edit_ctx is not None or self._bulk_ctx is not None:
+            self._edit()
+            return "break"
+        if self._rename_ctx is not None:
+            self._rename()
+            return "break"
+        # neither: let Treeview toggle the row open/closed as usual
+
+    def rename_staged(self, s: dict, new: str) -> bool:
+        """Rename a staged Vessel/Source or Weather (written via write_psu's
+        renames). False if empty or already staged in the same group."""
+        new = new.strip()
+        if not new or self.find_staged(s["group"], new) is not None:
+            return False
+        s["label"] = new
+        self.tree.item(s["iid"], text=new)
+        self._refresh_marks(s)
+        self._sort_group(s["group"])
+        self.on_change()
+        return True
+
+    def rename_container(self, iid: str, new: str) -> bool:
+        """Rename a study container (its label IS the study name the writer
+        emits). False if empty or another container already has the name."""
+        new = new.strip()
+        if not new or any(k != iid and c["label"].lower() == new.lower()
+                          for k, c in self.containers.items()):
+            return False
+        c = self.containers[iid]
+        c["label"] = new
+        self.tree.item(iid, text=new)
+        self._mark_container(iid)
+        self._sort_group("Studies")
+        self.on_change()
+        return True
+
+    def _rename(self):
+        """Modal name entry for the right-clicked model / study container."""
+        if self._rename_ctx is None:
+            return
+        kind, obj = self._rename_ctx
+        cur = self.containers[obj]["label"] if kind == "container" else obj["label"]
+        win = tk.Toplevel(self)
+        win.title(f"Rename: {cur}")
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Name").grid(row=0, column=0, padx=(0, 8))
+        var = tk.StringVar(value=cur)
+        ent = ttk.Entry(frm, textvariable=var, width=32)
+        ent.grid(row=0, column=1)
+        bar = ttk.Frame(frm)
+        bar.grid(row=1, column=0, columnspan=2, pady=(10, 0))
+
+        def ok():
+            new = var.get()
+            done = (self.rename_container(obj, new) if kind == "container"
+                    else self.rename_staged(obj, new))
+            if not done:
+                messagebox.showerror(
+                    "Rename", f"Cannot rename to {new.strip()!r} — empty or "
+                    "that name is already staged there.", parent=win)
+                return
+            win.destroy()
+        ttk.Button(bar, text="OK", command=ok).pack(side="left", padx=4)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        win.bind("<Return>", lambda e: ok())   # Enter = OK
+        ent.focus_set()
+        ent.select_range(0, "end")
+        win.grab_set()
+        win.wait_window()
+
+    def _set_edit(self, s: dict, label: str, value):
+        """Store one staged edit (an SI float, enum code, or note text) and
+        refresh the open sections so the row shows it (blue bold)."""
+        edits = s.setdefault("edits", {})
+        edits[label] = value
+        node = s["ws"].nodes[s["ids"][0]]
+        if label == "Bund Area" and node.cls in ("Vessel", "Source") \
+                and not psu.model_bund(s["ws"], node)[0]:
+            # enabling a bund: height defaults to 0 (explicit, revertible)
+            edits.setdefault("Bund Height", 0.0)
+        self._fix_bund_header(s)
+        self.rerender()
+        self._refresh_marks(s)
+        self.on_change()
+
+    def _clear_edit(self, s: dict, label: str):
+        edits = s.get("edits", {})
+        edits.pop(label, None)
+        node = s["ws"].nodes[s["ids"][0]]
+        if label == "Bund Area" and node.cls in ("Vessel", "Source") \
+                and not psu.model_bund(s["ws"], node)[0]:
+            edits.pop("Bund Height", None)   # a new bund can't outlive its area
+        self._fix_bund_header(s)
+        self.rerender()
+        self._refresh_marks(s)
+        self.on_change()
+
+    # --- revert to source (right-click "Revert to Source") ---
+    @staticmethod
+    def _label_section(label: str) -> str:
+        """Which model section a staged-edit label belongs to: DG (a segment
+        field), BD (a bund field), NT (the model's own Note row), else IN."""
+        if label.startswith("Segment "):
+            return "DG"
+        if label in ("Bund Area", "Bund Height"):
+            return "BD"
+        if label == "Note":
+            return "NT"
+        return "IN"
+
+    def _scoped_labels(self, s: dict, iid: str) -> list:
+        """The staged-edit labels of `s` living at-or-below tree row `iid` (a
+        section / segment / Note / single-field row). [] when none."""
+        edits = list(s.get("edits") or {})
+        if not edits:
+            return []
+        node = s["ws"].nodes[s["ids"][0]]
+        nid = node.id
+        body = self._body(iid)
+        if body == f"NT{nid}":
+            return [l for l in edits if l == "Note"]
+        if body in (f"IN{nid}", f"DG{nid}", f"BD{nid}"):
+            return [l for l in edits if self._label_section(l) == body[:2]]
+        if body.startswith(f"SG{nid}."):
+            k = body[len(f"SG{nid}."):]
+            if k.isdigit():            # the whole Segment row (all its fields)
+                return [l for l in edits
+                        if l.startswith(f"Segment {int(k) + 1} · ")]
+            # else a field row within a segment -> _edit_target resolves it
+        tgt = self._edit_target(iid)   # a single editable field row
+        if tgt is not None:
+            lab = tgt[2]
+            return [lab] if lab in edits else []
+        return []
+
+    def _revert_plan(self, iid):
+        """What a "Revert to Source" on row `iid` would undo, or None when
+        nothing there is modified: ("container", iid) reverts every model in a
+        study (+ its own rename); ("item", s, "all") reverts a whole staged
+        object; ("item", s, [labels]) reverts a section / field subtree."""
+        if iid in self.containers:
+            c = self.containers[iid]
+            # only a COPIED study has a source name to revert to; a user-added
+            # study (ws None) is revertable only through its models' changes
+            renamed = (c["ws"] is not None and c["ids"]
+                       and c["label"] != c["ws"].nodes[c["ids"][0]].name)
+            mod = renamed or any(self._modified(s) for s in self.staged
+                                 if s["group"] == iid)
+            return ("container", iid) if mod else None
+        byiid = {s["iid"]: s for s in self.staged}
+        if iid in byiid:                       # the staged object's own row
+            s = byiid[iid]
+            return ("item", s, "all") if self._modified(s) else None
+        top = self.tree.parent(iid)            # a field/section row inside one
+        while top and top not in byiid:
+            top = self.tree.parent(top)
+        if not top:
+            return None
+        s = byiid[top]
+        labels = self._scoped_labels(s, iid)
+        return ("item", s, labels) if labels else None
+
+    def _revert_item(self, s: dict, scope):
+        """Undo staged changes on one object: scope "all" drops every edit,
+        the rename, and the result/unfreeze flags; else it's a list of edit
+        labels to drop."""
+        edits = s.setdefault("edits", {})
+        node = s["ws"].nodes[s["ids"][0]]
+        drop = list(edits) if scope == "all" else list(scope)
+        for lab in drop:
+            edits.pop(lab, None)
+            if lab == "Bund Area" and not psu.model_bund(s["ws"], node)[0]:
+                edits.pop("Bund Height", None)
+        if scope == "all":
+            s.pop("strip_results", None)
+            s.pop("strip_results_weather", None)
+            if s.get("unfreeze"):
+                s["unfreeze"] = False
+                self._refresh_pure(s)
+            if s["label"] != node.name \
+                    and self.find_staged(s["group"], node.name) in (None, s):
+                s["label"] = node.name        # undo rename (unless it collides)
+                self.tree.item(s["iid"], text=node.name)
+                self._sort_group(s["group"])
+        self._fix_bund_header(s)
+        self.rerender()
+        self._refresh_marks(s)
+        self.on_change()
+
+    def _revert(self):
+        """Execute the computed revert plan (right-click "Revert to Source")."""
+        plan = self._revert_ctx
+        if plan is None:
+            return
+        if plan[0] == "container":
+            iid = plan[1]
+            c = self.containers[iid]
+            for s in [s for s in self.staged if s["group"] == iid]:
+                self._revert_item(s, "all")
+            src = (c["ws"].nodes[c["ids"][0]].name
+                   if c["ws"] is not None and c["ids"] else None)
+            if src is not None and c["label"] != src \
+                    and not any(k != iid and cc["label"].lower() == src.lower()
+                                for k, cc in self.containers.items()):
+                c["label"] = src
+                self.tree.item(iid, text=src)
+                self._sort_group("Studies")
+            self._mark_container(iid)
+            self.on_change()
+        else:
+            _, s, scope = plan
+            self._revert_item(s, scope)
+
+    # --- CSV export (opens straight into Excel) ---
+    def export_rows(self) -> list[tuple]:
+        """The New File's contents as (Group, Object, Section, Field, Value,
+        Edited) rows — what write_psu will produce: staged edits applied,
+        renames as the object names, values in the current display units."""
+        rows = []
+
+        def put(group, obj, section, label, value, edited=False):
+            rows.append((group, obj, section, label, value,
+                         "yes" if edited else ""))
+
+        def obj_rows(group, s):
+            ws, node = s["ws"], s["ws"].nodes[s["ids"][0]]
+            ed = s.get("edits") or {}
+            put(group, s["label"], "", "Name", s["label"],
+                s["label"] != node.name)
+
+            def fields(section, flds, seg=None):
+                for f in flds:
+                    ov = self._overlay(s, f.label, seg)
+                    put(group, s["label"], section, f.label,
+                        ov if ov is not None else f.value, ov is not None)
+            if node.cls in ("Vessel", "Source"):
+                fields("Input", psu.model_inputs(ws, node, self.units))
+                segs = psu.source_segments(ws, node, self.units)
+                if segs:
+                    for k, seg in enumerate(segs):
+                        fields(f"Discharge · Segment {k + 1}", seg, seg=k)
+                else:
+                    fields("Discharge", psu.model_discharge(ws, node, self.units))
+                new_bund = "Bund Area" in ed and not psu.model_bund(ws, node)[0]
+                put(group, s["label"], "Bund", "Enabled",
+                    "Yes" if new_bund or psu.model_bund(ws, node)[0] else "No",
+                    new_bund)
+                fields("Bund", psu.model_bund(ws, node, self.units)[1])
+                ov = self._overlay(s, "Note")   # own row after Bund
+                put(group, s["label"], "", "Note",
+                    ov if ov is not None else psu.note(ws, node) or "-",
+                    ov is not None)
+            elif node.cls == "Weather":
+                fields("Weather", psu.weather_fields(ws, node, self.units))
+            elif node.cls == "streamType":
+                if psu.is_pure(node):
+                    frozen = node.name in psu.frozen_chemicals(ws)
+                    put(group, s["label"], "Material", "Frozen",
+                        "Unfrozen (Forced)" if s.get("unfreeze")
+                        else "Frozen" if frozen
+                        else "Unfrozen (PHAST Default)", s.get("unfreeze"))
+                    nt = psu.note(ws, node)
+                    if nt:
+                        put(group, s["label"], "Material", "Note", nt)
+                else:
+                    basis, mrows = psu.material_rows(ws, node, dual=True)
+                    put(group, s["label"], "Material", "Basis", basis)
+                    for r in mrows:
+                        if len(r) == 3:
+                            put(group, s["label"],
+                                "Composition (mole % / mass %)", r[0],
+                                f"{r[1]} / {r[2]}")
+                        else:
+                            put(group, s["label"], "Material", r[0], r[1])
+        for c_iid, c in self.containers.items():
+            for s in sorted((s for s in self.staged if s["group"] == c_iid),
+                            key=lambda s: s["label"].lower()):
+                obj_rows(f"Study: {c['label']}", s)
+        for grp in ("Pures", "Mixtures", "Global Weathers", "Parameters"):
+            for s in sorted((s for s in self.staged if s["group"] == grp),
+                            key=lambda s: s["label"].lower()):
+                obj_rows(grp, s)
+        return rows
+
+    def export_csv(self):
+        """Write the staged New File to a CSV (utf-8 BOM so Excel opens the
+        °C/m² symbols correctly)."""
+        if not (self.staged or self.containers):
+            messagebox.showinfo("Export CSV", "Nothing staged yet.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Export New File as CSV", defaultextension=".csv",
+            filetypes=[("CSV", "*.csv"), ("All", "*.*")])
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            wr = csv.writer(f)
+            wr.writerow(("Group", "Object", "Section", "Field", "Value", "Edited"))
+            wr.writerows(self.export_rows())
+        messagebox.showinfo("Export CSV", f"Wrote {path}")
+
+    def _source_display(self, s: dict, label: str) -> str:
+        """A field's source value rendered like the field views (the 'was'
+        side of the change log)."""
+        node = s["ws"].nodes[s["ids"][0]]
+        spec = psu.edit_spec(s["ws"], node, label)
+        if spec is None:
+            return "-"
+        target, attr, kind, elem = spec
+        if kind == "note":
+            return psu.note(s["ws"], node) or "-"
+        raw = (target.arrays[attr][elem] if elem is not None
+               else target.attrs.get(attr))
+        if raw is None:
+            return "-"
+        v = int(float(raw)) if kind in psu.EDIT_ENUMS else float(raw)
+        return psu.edit_display(v, kind, self.units)
+
+    def _obj_changes(self, s: dict) -> list[str]:
+        """Human-readable change lines for one staged object (edits as
+        old -> new, rename, result removal) — the change log's detail."""
+        node = s["ws"].nodes[s["ids"][0]]
+        out = []
+        if s["label"] != node.name:
+            out.append(f'renamed from "{node.name}"')
+        for label, val in (s.get("edits") or {}).items():
+            spec = psu.edit_spec(s["ws"], node, label)
+            if spec is None:
+                continue
+            kind = spec[2]
+            new = psu.edit_display(val, kind, self.units)
+            if kind == "note":
+                out.append(f'Note: "{new}"')
+            else:
+                out.append(f"{label}: {self._source_display(s, label)} -> {new}")
+        if s.get("strip_results"):
+            out.append("saved results removed")
+        if s.get("strip_results_weather"):
+            out.append("saved results removed file-wide for this weather case")
+        return out
+
+    def change_log(self, name: str) -> str:
+        """The detail behind the status bar: staged counts + every edit,
+        rename and result removal, written next to the saved PSU as a .log."""
+        n_models = sum(1 for s in self.staged if s["group"] in self.containers)
+        n_mat = sum(1 for s in self.staged if s["group"] in ("Pures", "Mixtures"))
+        n_wx = sum(1 for s in self.staged if s["group"] == "Global Weathers")
+        uname = next((k for k, v in psu.UNIT_SYSTEMS.items()
+                      if v is self.units), "?")
+        L = [f"Change log for {name}.PSU",
+             f"Generated {datetime.now():%Y-%m-%d %H:%M:%S}",
+             f"Display units: {uname}",
+             f"Staged: {n_models} model(s) in {len(self.containers)} study(ies), "
+             f"{n_mat} material(s), {n_wx} weather(s)", "",
+             "CHANGES", "-------"]
+        any_change = False
+        for iid, c in self.containers.items():
+            hdr = f'Study "{c["label"]}"'
+            if c["ws"] is None:
+                hdr += " (new)"
+            models = sorted((s for s in self.staged if s["group"] == iid),
+                            key=lambda s: s["label"].lower())
+            blocks = [(s, self._obj_changes(s)) for s in models]
+            blocks = [(s, ch) for s, ch in blocks if ch]
+            if not blocks and not c["ws"] is None:
+                continue
+            L.append(hdr)
+            any_change = True
+            for s, ch in blocks:
+                L.append(f'  {s["ws"].nodes[s["ids"][0]].cls} "{s["label"]}":')
+                L += [f"    - {x}" for x in ch]
+        wx_blocks = [(s, self._obj_changes(s)) for s in self.staged
+                     if s["group"] == "Global Weathers"]
+        wx_blocks = [(s, ch) for s, ch in wx_blocks if ch]
+        if wx_blocks:
+            any_change = True
+            L.append("Weathers")
+            for s, ch in wx_blocks:
+                L.append(f'  Weather "{s["label"]}":')
+                L += [f"    - {x}" for x in ch]
+        forced = [s for s in self.staged
+                  if s["group"] == "Pures" and s.get("unfreeze")]
+        if forced:
+            any_change = True
+            L.append("Materials")
+            for s in forced:
+                L.append(f'  Pure "{s["label"]}": forced to Unfrozen '
+                         "(uses PHAST database defaults)")
+        if not any_change:
+            L.append("(no edits, renames or result removals)")
+        return "\n".join(L) + "\n"
+
+    def _fix_bund_header(self, s: dict):
+        """The Bund section row's Yes/No: an edited area on a bund-less model
+        means the saved file WILL have a bund."""
+        node = s["ws"].nodes[s["ids"][0]]
+        if node.cls not in ("Vessel", "Source"):
+            return
+        bd = f"{s['iid'].partition('|')[0]}|BD{node.id}"
+        if self.tree.exists(bd):
+            has = psu.model_bund(s["ws"], node)[0] \
+                or "Bund Area" in (s.get("edits") or {})
+            self.tree.set(bd, "cls", "Yes" if has else "No")
+
+    def _edit(self):
+        """Modal editor for one staged field: numeric entry in the current
+        unit system, enum dropdown, or note text. OK stores the value on the
+        staged item (applied by write_psu on save); Revert drops it. With a
+        multi-selection of staged models/weathers it's the bulk editor."""
+        if self._bulk_ctx is not None:
+            self._bulk_edit(self._bulk_ctx)
+            return
+        if self._edit_ctx is None:
+            return
+        s, node, label = self._edit_ctx
+        ws = s["ws"]
+        target, attr, kind, elem = psu.edit_spec(ws, node, label)
+        cur = (s.get("edits") or {}).get(label)
+        raw = (target.arrays[attr][elem] if target is not None
+               and elem is not None else None)
+        win = tk.Toplevel(self)
+        win.title(f"Edit: {label} — {node.name}")
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=label).grid(row=0, column=0, sticky="nw", padx=(0, 8))
+        var = txt = None
+        if kind in psu.EDIT_ENUMS:
+            src = int(float(raw if raw is not None else target.attrs[attr]))
+            var = tk.StringVar(value=psu.edit_display(
+                cur if cur is not None else src, kind, self.units))
+            w = ttk.Combobox(frm, textvariable=var, state="readonly", width=24,
+                             values=list(psu.EDIT_ENUMS[kind].values()))
+        elif kind == "note":
+            w = txt = tk.Text(frm, width=48, height=4, wrap="word")
+            txt.insert("1.0", cur if cur is not None else psu.note(ws, node))
+        else:
+            num, unit = psu.edit_entry(
+                cur if cur is not None
+                else float(raw if raw is not None
+                           else target.attrs.get(attr, 0)),   # e.g. DikeArea
+                kind, self.units)                             # absent: no bund yet
+            var = tk.StringVar(value=num)
+            w = ttk.Entry(frm, textvariable=var, width=16, justify="right")
+            ttk.Label(frm, text=unit).grid(row=0, column=2, sticky="w", padx=(4, 0))
+        w.grid(row=0, column=1, sticky="w")
+        bar = ttk.Frame(frm)
+        bar.grid(row=1, column=0, columnspan=3, pady=(10, 0))
+
+        def ok():
+            try:
+                v = (txt.get("1.0", "end").rstrip("\n") if kind == "note"
+                     else psu.edit_to_si(var.get(), kind, self.units))
+            except ValueError:
+                messagebox.showerror("Edit", f"Not a valid value: {var.get()!r}",
+                                     parent=win)
+                return
+            win.destroy()
+            self._set_edit(s, label, v)
+        ttk.Button(bar, text="OK", command=ok).pack(side="left", padx=4)
+        if cur is not None:
+            ttk.Button(bar, text="Revert to source", command=lambda: (
+                win.destroy(), self._clear_edit(s, label))).pack(side="left", padx=4)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        if kind != "note":   # Enter = OK (a note's text field needs Enter)
+            win.bind("<Return>", lambda e: ok())
+        w.focus_set()
+        win.grab_set()
+        win.wait_window()
+
+    def _remove(self):
+        cur = self.tree.focus()
+        sel = self.tree.selection()
+        for iid in (sel if cur in sel else (cur,)):   # multi-selection removes
+            if not self.tree.exists(iid):   # went with its container already
+                continue
+            if iid in self.containers:
+                self.remove_container(iid)
+                continue
+            s = next((s for s in self.staged if s["iid"] == iid), None)
+            if s is not None:
+                group = self.tree.parent(s["iid"])
+                self.remove_staged(s)
+                if group == "newstudy" and not self.tree.get_children(group):
+                    self.remove_container(group)   # emptied generated study
 
     def remove_container(self, iid):
         """Remove a study container and every model staged inside it."""
@@ -696,6 +1974,7 @@ class NewFileColumn(TreeColumn):
         self.views.pop(s["iid"], None)
         self.tree.delete(s["iid"])
         self._recount(group)
+        self._mark_container(group)   # may unmark once modified children go
 
 
 class App(tk.Tk):
@@ -721,9 +2000,13 @@ class App(tk.Tk):
         self.paned = ttk.PanedWindow(self, orient="horizontal")
         self.paned.pack(fill="both", expand=True)
 
-        self.info = tk.Text(self, height=10, wrap="word")
-        self.info.pack(fill="x")
-        self.info.insert("1.0", "Select objects in any column to preview the transfer set.")
+        # one-line status bar: staged-work summary; progress bar during loads
+        row = ttk.Frame(self)
+        row.pack(fill="x")
+        self.status = ttk.Label(row, text="Open a PSU to begin.", anchor="w")
+        self.status.pack(side="left", fill="x", expand=True, padx=6, pady=2)
+        self.pbar = ttk.Progressbar(row, length=220)   # packed while loading
+        self._loading = False
 
         for p in paths:
             self.load(p)
@@ -751,9 +2034,48 @@ class App(tk.Tk):
             if self.newcol is not None:
                 self.newcol.rerender()
 
+    def _run_bg(self, verb: str, fn):
+        """Run fn(progress_callback) on a worker thread while the main thread
+        pumps events, so the window stays live and the status bar shows real
+        progress ("<verb> — n of t objects…"). Synchronous to the caller:
+        returns fn's result, re-raising its exception. `_loading` guards
+        against re-entrant loads/saves while events are being pumped."""
+        self._loading = True
+        self.pbar.pack(side="right", padx=6)
+        prog, box = {"n": 0, "t": 0}, {}
+
+        def work():
+            try:
+                box["out"] = fn(lambda n, t: prog.update(n=n, t=t))
+            except Exception as e:   # re-raised on the main thread below
+                box["err"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():
+            t = prog["t"]
+            self.pbar.configure(maximum=t or 1, value=prog["n"] if t else 0)
+            self.status.config(text=f"{verb} — {prog['n']:,} of {t:,} objects…"
+                               if t else f"{verb}…")
+            self.update()
+            th.join(0.05)
+        self.pbar.pack_forget()
+        self._loading = False
+        if "err" in box:
+            raise box["err"]
+        return box["out"]
+
     def load(self, path: str):
-        ws = psu.parse(path)
-        col = FileColumn(self.paned, ws, self.refresh, psu.UNIT_SYSTEMS[self.units_name.get()],
+        if self._loading:
+            return
+        fname = path.split("\\")[-1].split("/")[-1]
+        try:
+            ws = self._run_bg(f"Loading {fname}",
+                              lambda p: psu.parse(path, progress=p))
+        except Exception as e:
+            self.status.config(text=f"Failed to load {fname}: {e}")
+            messagebox.showerror("Open PSU", f"Could not load {fname}:\n{e}")
+            return
+        col = FileColumn(self.paned, ws, psu.UNIT_SYSTEMS[self.units_name.get()],
                          on_close=self.close_column, on_move=self.move_column,
                          on_compare=self.compare, on_copy=self.copy_to_new)
         if self.newcol is not None:   # keep the New File column pinned far right
@@ -762,13 +2084,15 @@ class App(tk.Tk):
             self.paned.add(col, weight=1)
         self.columns.append(col)
         DragCopy(col, self)   # drag rows onto the New File column to copy
+        self.update_status()
 
     # --- New File staging (the writer's input; nothing hits disk yet) ---
     def new_file(self):
         if self.newcol is None:
             self.newcol = NewFileColumn(self.paned, psu.UNIT_SYSTEMS[self.units_name.get()],
                                         on_close=self.close_new,
-                                        on_save=self.save_new)
+                                        on_save=self.save_new,
+                                        on_change=self.update_status)
             self.paned.add(self.newcol, weight=1)
 
     def save_new(self, _col=None):
@@ -802,14 +2126,139 @@ class App(tk.Tk):
                 weathers.append((s["ws"], s["ids"][0]))
             elif s["group"] == "Parameters":
                 params = (s["ws"], s["ids"][0])
+        # staged renames: a model whose label differs from its source name gets
+        # its -XO line rewritten; a renamed study flows in via its container
+        # label (the writer's graft-rename path, same as New Study)
+        renames = {}
+        for s in nc.staged:
+            if (s["group"] in nc.containers or s["group"] == "Global Weathers") \
+                    and s["label"] != s["ws"].nodes[s["ids"][0]].name:
+                renames[(id(s["ws"]), s["ids"][0])] = s["label"]
+        # stale results: PHAST deletes a model's saved results when an input
+        # changes without a re-run (pinned by Sample_SavedResults vs
+        # Sample_NoSavedResults) — mimic it, scoped to what the change
+        # actually invalidates (user decision 2026-07-11). Notes and renames
+        # never strip. Vessels: a P/T/Leak Size edit invalidates the
+        # discharge calc -> ALL wrappers go; a Height/Direction/Bund-only
+        # edit keeps the still-valid discharge wrappers (NON_DISCHARGE).
+        # Sources: any non-Note edit strips all (segments/bund feed every
+        # calc). A value-edited staged weather stales just that case across
+        # every model — same as its explicit per-weather "Remove Results".
+        wx_stale = {s["ws"].nodes[s["ids"][0]].name for s in nc.staged
+                    if s["group"] == "Global Weathers"
+                    and (s.get("strip_results_weather")
+                         or any(lab != "Note"
+                                for lab in s.get("edits") or {}))}
+        disch_inputs = {"Pressure", "Temperature", "Leak Size"}
+        # ponytail: + Mass/Volume here if they ever become editable
+        strip = {}
+        for s in nc.staged:
+            if s["group"] not in nc.containers:
+                continue
+            key = (id(s["ws"]), s["ids"][0])
+            labs = {lab for lab in (s.get("edits") or {}) if lab != "Note"}
+            is_source = s["ws"].nodes[s["ids"][0]].cls == "Source"
+            if s.get("strip_results") or labs & disch_inputs \
+                    or (labs and is_source):
+                strip[key] = True
+            elif labs or wx_stale:
+                spec = set(wx_stale)
+                if labs:
+                    spec.add(psu.NON_DISCHARGE)
+                strip[key] = spec
+        # Pures forced to Unfrozen: drop their registry DataItems (by chemical
+        # name — registry data is shared by name)
+        unfreeze = {s["ws"].nodes[s["ids"][0]].name for s in nc.staged
+                    if s["group"] == "Pures" and s.get("unfreeze")}
+        # staged edits -> per-node attr substitutions (+ synthesized notes)
+        edits, new_notes = {}, []
+        for s in nc.staged:
+            for label, val in (s.get("edits") or {}).items():
+                sws = s["ws"]
+                node = sws.nodes[s["ids"][0]]
+                spec = psu.edit_spec(sws, node, label)
+                if spec is None:
+                    continue
+                target, attr, kind, elem = spec
+                if kind == "note":
+                    lines = str(val).splitlines() or [""]
+                    if target is None:
+                        new_notes.append((sws, node.id, lines))
+                    else:
+                        edits.setdefault((id(sws), target.id), {})[attr] = lines
+                elif elem is not None:   # one array element (a Segment field)
+                    edits.setdefault((id(sws), target.id), {}) \
+                         .setdefault(attr, {})[elem] = val
+                else:
+                    edits.setdefault((id(sws), target.id), {})[attr] = val
+                    # adding a bund to a bund-less model: flip Dike -> 1 on
+                    # LocationData (DikeArea itself is inserted by the writer)
+                    if label in ("Bund Area", "Bund Height"):
+                        loc = psu.edit_spec(sws, node, "Bund Area")[0]
+                        if loc.attrs.get("Dike") != "1":
+                            edits.setdefault((id(sws), loc.id), {})["Dike"] = 1
+            # dependent values (user decision 2026-07-11): mark what a Vessel
+            # edit invalidates null/stale (state 1 + sentinel; the
+            # null-sample shape) so neither PHAST nor a reopen of the file
+            # here reads them as real. P/T -> the stored phase + the
+            # PHAST-computed one of Mass/Volume; an edited Mass/Volume is
+            # the new user-entered basis -> the other goes stale, plus the
+            # discharge Duration (inventory/rate) inside the kept discharge
+            # wrappers. Leak Size/Height/Direction/Bund stale nothing.
+            node = s["ws"].nodes[s["ids"][0]]
+            labs = set(s.get("edits") or {})
+            mv = {"Mass": "Inventory", "Volume": "VolumeInventory"}
+            edited_mv = {mv[l] for l in labs & mv.keys()}
+            if node.cls == "Vessel" and \
+                    (edited_mv or {"Pressure", "Temperature"} & labs):
+                disc = psu._child(s["ws"], node.id, "Discharge")
+                if disc is not None:
+                    dep = edits.setdefault((id(s["ws"]), disc.id), {})
+                    if {"Pressure", "Temperature"} & labs:
+                        dep.setdefault("PhaseCode", psu.STALE)
+                    stale_mv = (set(mv.values()) - edited_mv if edited_mv
+                                else {a for a in mv.values()
+                                      if disc.aflags.get(a) != "7"})
+                    for a in stale_mv:
+                        dep.setdefault(a, psu.STALE)
+                if edited_mv:
+                    for i in s["ws"].subtree(node.id):
+                        if s["ws"].nodes[i].cls == "DischargeResults":
+                            edits.setdefault((id(s["ws"]), i), {})[
+                                "AvgReleaseDurations"] = psu.STALE
+        if self._loading:
+            return
         try:
-            warns = psu.write_psu(path, name, template, studies, materials,
-                                  weathers, params)
+            warns = self._run_bg(
+                f"Saving {name}.PSU",
+                lambda p: psu.write_psu(path, name, template, studies,
+                                        materials, weathers, params,
+                                        edits=edits, new_notes=new_notes,
+                                        renames=renames, strip_results=strip,
+                                        unfreeze=unfreeze, progress=p))
         except Exception as e:   # surface it; don't take the GUI down
+            self.status.config(text=f"Save failed: {e}")
             messagebox.showerror("Save New File", f"Write failed: {e}")
             return
+        log_note = ""
+        if nc.save_log.get():
+            log_path = os.path.splitext(path)[0] + ".log"
+            try:
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.write(nc.change_log(name))
+                log_note = f"\n\nChange log: {log_path}"
+            except OSError as e:
+                log_note = f"\n\nChange log NOT written: {e}"
+        self.status.config(text=f"Wrote {name}.PSU"
+                           + (f" — {len(warns)} warning(s)" if warns else "")
+                           + " · validate it in PHAST")
         msg = (f"Wrote {path}\n\nOpen it in PHAST to validate — "
                "that is the only real check.")
+        if strip:
+            msg += (f"\n\nSaved results removed from {len(strip)} model(s) "
+                    "(edited inputs and/or explicit removal) — PHAST deletes "
+                    "results when inputs change; re-run them to regenerate.")
+        msg += log_note
         if warns:
             msg += "\n\nWarnings:\n" + "\n".join(f"• {x}" for x in warns)
         messagebox.showinfo("Save New File", msg)
@@ -818,6 +2267,7 @@ class App(tk.Tk):
         self.paned.forget(col)
         col.destroy()
         self.newcol = None
+        self.update_status()
 
     def copy_to_new(self, col: FileColumn, iid, target=None):
         """Stage a row into the New File column, pulling its linked materials
@@ -856,7 +2306,10 @@ class App(tk.Tk):
                 self._stage_model(ws, m, fname, c_iid)
             return
         if kind in ("Vessel", "Source"):
-            group = target if target in nc.containers else nc.default_study()
+            # drop target (drag) wins; else the study selected in the New File
+            # column; else the generated New Study
+            group = (target if target in nc.containers
+                     else nc.selected_study() or nc.default_study())
             prev = nc.find_staged(group, obj.name)
             if prev is not None and prev["ws"] is ws and prev["ids"][0] == obj.id:
                 messagebox.showinfo("Copy to new file",
@@ -900,6 +2353,21 @@ class App(tk.Tk):
                                     pick=("Keep staged", "Use new"))
         return choice == 1
 
+    @staticmethod
+    def _collision(a, b):
+        """(conflicts, verifies, notes) that should drive a material duel. Two
+        benign cases are cleared so they dedup silently: a 'unfrozen in both'
+        verify (all stored content equal → both resolve identically in the
+        destination), and — when both materials are *fully* unfrozen — the
+        method/property notes too (install/version artifacts the destination
+        install governs; see psu.signature_diff). Genuine conflicts
+        (composition, frozen-coefficient differences) always remain."""
+        conflicts, verifies, notes = psu.signature_diff(a, b)
+        verifies = [v for v in verifies if "unfrozen in both" not in v]
+        if psu._all_unfrozen(a) and psu._all_unfrozen(b):
+            notes = []
+        return conflicts, verifies, notes
+
     def _stage_mat(self, ws, view, fname, group, quiet=True) -> bool:
         """Stage a material view; a name collision triggers the equality check
         (names are unique per file, so same-file collisions are the same node).
@@ -913,10 +2381,7 @@ class App(tk.Tk):
         if prev["ws"] is not ws:
             a = psu.material_signature(prev["ws"], prev["ws"].nodes[prev["ids"][0]])
             b = psu.material_signature(ws, ws.nodes[view.real_id])
-            conflicts, verifies, notes = psu.signature_diff(a, b)
-            # "unfrozen in both" alone is benign: with all stored content equal,
-            # both copies resolve identically in the destination install
-            verifies = [v for v in verifies if "unfrozen in both" not in v]
+            conflicts, verifies, notes = self._collision(a, b)
             if conflicts or verifies or notes:
                 if self._material_duel(prev, ws, view, fname, a, b):
                     nc.remove_staged(prev)
@@ -973,7 +2438,7 @@ class App(tk.Tk):
         self.paned.forget(col)
         self.columns.remove(col)
         col.destroy()
-        self.refresh()
+        self.update_status()
 
     def move_column(self, col: FileColumn, delta: int):
         i = self.columns.index(col)
@@ -981,7 +2446,6 @@ class App(tk.Tk):
         if 0 <= j < len(self.columns):
             self.paned.insert(j, col)   # repositions an already-managed pane
             self.columns.insert(j, self.columns.pop(i))
-            self.refresh()
 
     # --- cross-file comparison (identity match by name; see psu.find_*) ---
     def _compare_target(self):
@@ -998,8 +2462,9 @@ class App(tk.Tk):
         column's right-click menu; falls back to the current selection."""
         tgt = target or self._compare_target()
         if tgt is None:
-            messagebox.showinfo("Compare", "Right-click a Vessel/Source or a "
-                                "Pure/Mixture row to compare it across files.")
+            messagebox.showinfo("Compare", "Right-click a Vessel/Source, "
+                                "Pure/Mixture, or Weather row to compare it "
+                                "across files.")
             return
         kind, obj = tgt
         units = psu.UNIT_SYSTEMS[self.units_name.get()]
@@ -1010,6 +2475,10 @@ class App(tk.Tk):
                 title = f"{obj} — user-entered values"
                 st = psu.find_material(col.ws, obj)
                 cells = self._material_cells(col.ws, st) if st is not None else None
+            elif kind == "weather":
+                title = f"{obj} — weather"
+                w = psu.find_weather(col.ws, obj)
+                cells = self._weather_cells(col.ws, w, units) if w is not None else None
             else:
                 name, study = obj
                 title = f"{name} ({study})" if study else name
@@ -1035,19 +2504,33 @@ class App(tk.Tk):
             if len(r) == 3:
                 cells[r[0]] = r[ent] if ent else (r[1] if r[1] != "-" else r[2])
         if psu.is_pure(st):
-            cells["Frozen"] = ("frozen" if st.name in psu.frozen_chemicals(ws)
-                               else "unfrozen (uses defaults)")
+            cells["Frozen"] = ("Frozen" if st.name in psu.frozen_chemicals(ws)
+                               else "Unfrozen (PHAST Default)")
         cells["Note"] = rows[-1][1]
         return cells
 
     @staticmethod
+    def _weather_cells(ws, w, units):
+        """The compare-window rows for one Weather: its curated field list."""
+        return {f.label: f.value for f in psu.weather_fields(ws, w, units)}
+
+    @staticmethod
     def _model_cells(ws, m, units):
         """The compare-window rows for one Vessel/Source: Study, Input +
-        Discharge fields, its material as normalized mole % (Note stays text)."""
+        Discharge fields, its material as normalized mole % (Note stays text).
+        A Source's discharge is one row group per segment."""
         cells = {"Study": psu.study_of(ws, m)}
-        for sec, fn in (("Input", psu.model_inputs), ("Discharge", psu.model_discharge)):
-            for f in fn(ws, m, units):
-                cells[f"{sec} · {f.label}"] = f.value
+        for f in psu.model_inputs(ws, m, units):
+            cells[f"Input · {f.label}"] = f.value
+        segs = psu.source_segments(ws, m, units)
+        if segs:
+            for k, seg in enumerate(segs):
+                for f in seg:
+                    cells[f"Discharge · Segment {k + 1} · {f.label}"] = f.value
+        else:
+            for f in psu.model_discharge(ws, m, units):
+                cells[f"Discharge · {f.label}"] = f.value
+        cells["Note"] = psu.note(ws, m) or "-"   # own row, no longer an Input
         for r in psu.model_material(ws, m)[1]:
             cells[f"Material · {r[0]}"] = r[1]
         return cells
@@ -1106,22 +2589,36 @@ class App(tk.Tk):
             return choice[0] if choice else None
         return tv
 
-    def refresh(self):
-        lines = []
-        for col in self.columns:
-            sel = col.selected_ids()
-            if not sel:
-                continue
-            clo = col.ws.closure(sel)
-            by = Counter(col.ws.nodes[i].cls for i in clo)
-            fname = col.ws.path.split("\\")[-1].split("/")[-1]
-            lines.append(f"{fname}: {len(sel)} selected -> {len(clo)} nodes travel "
-                         f"(subtree + hidden references)")
-            for cls, c in by.most_common(12):
-                lines.append(f"    {c:6d}  {FRIENDLY.get(cls, cls)}")
-        self.info.delete("1.0", "end")
-        self.info.insert("1.0", "\n".join(lines) or
-                         "Select objects in any column to preview the transfer set.")
+    def update_status(self):
+        """The status bar's idle text: what's staged (the writer's actual
+        input — unlike the old closure preview, which undercounted)."""
+        nc = self.newcol
+
+        def n(count, word, plural=None):
+            return f"{count} {plural or word + 's' if count != 1 else word}"
+        if nc is None or not (nc.staged or nc.containers):
+            k = len(self.columns)
+            self.status.config(text=f"{n(k, 'file')} loaded — right-click or "
+                               "drag rows to stage a New File." if k
+                               else "Open a PSU to begin.")
+            return
+        models = sum(1 for s in nc.staged if s["group"] in nc.containers)
+        mats = sum(1 for s in nc.staged if s["group"] in ("Pures", "Mixtures"))
+        wx = sum(1 for s in nc.staged if s["group"] == "Global Weathers")
+        edits = sum(len(s.get("edits") or {}) for s in nc.staged)
+        renames = sum(1 for s in nc.staged if s["group"] in nc.containers
+                      and s["label"] != s["ws"].nodes[s["ids"][0]].name)
+        renames += sum(1 for c in nc.containers.values()
+                       if c["ws"] is not None and c["ids"]
+                       and c["label"] != c["ws"].nodes[c["ids"][0]].name)
+        parts = [f"Staged: {n(models, 'model')} in "
+                 f"{n(len(nc.containers), 'study', 'studies')}",
+                 n(mats, 'material'), n(wx, 'weather')]
+        if edits:
+            parts.append(n(edits, 'edit'))
+        if renames:
+            parts.append(n(renames, 'rename'))
+        self.status.config(text=" · ".join(parts))
 
 
 if __name__ == "__main__":

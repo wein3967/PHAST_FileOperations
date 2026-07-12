@@ -22,7 +22,9 @@ references ("hidden references"). Every node except the root (id 1) has a
 `Parent` PS attribute, so the containment tree is defined entirely by Parent
 pointers, not by nesting.
 
-This module only *reads*. Merge/transfer (writing) is a separate concern.
+This module reads (streaming parser + curated field views + the edit layer)
+and writes (write_psu: transfer staged content to a new file, with edits,
+renames and stale-result stripping applied). gui.py is the tkinter front end.
 """
 from __future__ import annotations
 import io
@@ -68,8 +70,12 @@ KEEP_ATTRS = {
 }
 
 # Array attributes to keep in full (Node.arrays) rather than just the first
-# element — moleAmount for composition, Notes for user notes on objects.
-KEEP_ARRAYS = {"moleAmount", "Notes"}
+# element — moleAmount for composition, Notes for user notes on objects, and
+# a Source's per-segment discharge arrays (one element per discharge segment,
+# usually 1-2 but uncapped; see source_segments).
+KEEP_ARRAYS = {"moleAmount", "Notes",
+               "ReleaseRates", "Velocities", "LiquidFractions", "Durations",
+               "Temperatures", "PhaseCodes"}
 
 # Enum decodings for the input fields. Confirmed against the sample files noted;
 # unknown codes fall back to "code <n>".
@@ -198,18 +204,25 @@ class Workspace:
         return [n for n in self.nodes.values() if n.cls == cls]
 
 
-def parse(path: str) -> Workspace:
+def parse(path: str, progress=None) -> Workspace:
     """Single streaming pass -> lightweight structural index (no attr values).
 
     Consumes iter_lines(), so peak memory is just the node index (~one small
     Node per object) plus one 16 MB chunk, independent of file size. This is
     what lets it scale past 2 GB without the ~2x-file-size peak of read-all.
+
+    `progress(nodes_done, nodes_total)` is called every couple thousand nodes
+    (total = the header's NodeCount; 0 if unreadable) — the GUI's load bar.
     """
     nodes: dict[int, Node] = {}
     cur_cls = ""
     xt_base: dict[str, str] = {}
     it = enumerate(iter_lines(path))
-    next(it), next(it), next(it)  # three header lines
+    next(it), next(it)            # header lines 1-2
+    try:                          # header line 3: "NodeCount <N>"
+        total = int(next(it)[1].split()[1])
+    except (ValueError, IndexError):
+        total = 0
     nextline = lambda: next(it)[1]   # noqa: E731
     for line0, s in it:
         if s.startswith("-XT "):
@@ -271,6 +284,8 @@ def parse(path: str) -> Workspace:
                 raise ValueError(f"unknown attr type {typ!r} at line {line1}")
         nodes[nid] = Node(nid, cur_cls, name, key, parent, refs, line0, line1,
                           kept, kflags, karrays)
+        if progress is not None and len(nodes) % 2048 == 0:
+            progress(len(nodes), total)
 
     root = next(nid for nid, nd in nodes.items() if nd.parent is None)
     ws = Workspace(path, nodes, root, xt_base=xt_base)
@@ -391,6 +406,15 @@ def material_signature(ws: "Workspace", st: "Node") -> dict:
                            for i in sub if ws.nodes[i].cls == "Property"}}
 
 
+def _all_unfrozen(sig: dict) -> bool:
+    """True when a material_signature carries no frozen data — every chemical
+    is unfrozen (None). Such a material resolves entirely to the destination
+    install's database at load, so its method/property differences are not
+    output-relevant (see signature_diff)."""
+    chems = sig["chemicals"]
+    return bool(chems) and all(v is None for v in chems.values())
+
+
 def signature_diff(sa: dict, sb: dict) -> tuple[list[str], list[str], list[str]]:
     """(conflicts, verifies, notes) between two material_signature() results.
 
@@ -401,10 +425,21 @@ def signature_diff(sa: dict, sb: dict) -> tuple[list[str], list[str], list[str]]
     evidence the sources differed (e.g. different installs) even when nothing
     is frozen, but the destination may recompute them at load (only checkable
     in PHAST). All three empty = same content, safe to dedup.
+
+    **Method `SelectedMethod` differences are conflicts ONLY when the material
+    carries frozen data on both sides.** When both materials are fully
+    unfrozen the chemical resolves entirely to the destination install's
+    database, so method (and property) differences are install/version
+    artifacts — they land in `notes`, not `conflicts`. (Verified against the
+    two large MPC files: their unfrozen Ethanes differ only by which
+    housekeeping Method/Property nodes each PHAST save recorded — every method
+    they share agrees exactly.) Composition and frozen-coefficient differences
+    stay conflicts regardless.
     """
     from math import isclose
     eq = lambda x, y: isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)
     conflicts, verifies, notes = [], [], []
+    both_unfrozen = _all_unfrozen(sa) and _all_unfrozen(sb)
     ca, cb = sa["composition"], sb["composition"]
     for n in sorted(set(ca) | set(cb), key=str.lower):
         if n not in ca or n not in cb:
@@ -429,9 +464,10 @@ def signature_diff(sa: dict, sb: dict) -> tuple[list[str], list[str], list[str]]
                     not all(eq(x, y) for x, y in zip(da[di][1], db[di][1])):
                 conflicts.append(f"{n} · {di}: coefficients differ")
     ma, mb = sa["methods"], sb["methods"]
+    mtier = notes if both_unfrozen else conflicts   # unfrozen -> install artifact
     for m in sorted(set(ma) | set(mb), key=str.lower):
         if ma.get(m) != mb.get(m):
-            conflicts.append(f"method {m}: {ma.get(m, '(absent)')} vs {mb.get(m, '(absent)')}")
+            mtier.append(f"method {m}: {ma.get(m, '(absent)')} vs {mb.get(m, '(absent)')}")
     pa, pb = sa["properties"], sb["properties"]
     for p in sorted(set(pa) | set(pb), key=str.lower):
         fmt = lambda t: ", ".join(f"{v:g}" for v in t) or "(empty)"
@@ -803,6 +839,13 @@ def find_material(ws: "Workspace", name: str) -> "Node | None":
     return next((n for n in ws.by_class("streamType") if n.name.lower() == low), None)
 
 
+def find_weather(ws: "Workspace", name: str) -> "Node | None":
+    """The Weather node with this name (case-insensitive) — cross-file identity
+    match for comparison."""
+    low = name.lower()
+    return next((n for n in ws.by_class("Weather") if n.name.lower() == low), None)
+
+
 def find_model(ws: "Workspace", name: str, study: str = "") -> "Node | None":
     """The Vessel/Source with this name (case-insensitive) — cross-file identity
     match. Model names can repeat across Studies, so a match inside the
@@ -843,6 +886,8 @@ def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
         v = _f(n.attrs.get(attr)) if n and attr in n.attrs else None
         if v is None:
             return "-"
+        if v <= NULL_SENTINEL:   # PHAST's null/stale marker — not a real value
+            return "Unknown"
         conv, label = units[quantity]
         return f"{conv(v):.4g} {label}"
 
@@ -867,9 +912,16 @@ def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
            "temperature")
     rows.append(Field("Temperature", tv + " (saturated)" if saturated("Temperature")
                       and tv != "-" else tv))
-    rows.append(Field("State", enum(disc if is_vessel else disp,
-                                    "PhaseCode" if is_vessel else "PhaseCodes",
-                                    RELEASE_STATES) or "-"))
+    # State: flag 1 = a placeholder/stale phase, not real data — every real
+    # model stores it at 7 (big-file scan); the null sample's never-run Source
+    # is the state-1 shape. Our writer stales a Vessel's PhaseCode the same
+    # way when its P/T are edited.
+    st_holder = disc if is_vessel else disp
+    st_attr = "PhaseCode" if is_vessel else "PhaseCodes"
+    sv = enum(st_holder, st_attr, RELEASE_STATES)
+    if sv is not None and st_holder.aflags.get(st_attr) == "1":
+        sv = "Unknown"
+    rows.append(Field("State", sv or "-"))
     rows.append(Field("Mass", q(disc if is_vessel else disp, "Inventory", "mass"),
                       inv_state("Inventory") if is_vessel else ""))
     rows.append(Field("Volume", q(disc, "VolumeInventory", "volume"),
@@ -882,8 +934,7 @@ def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
     else:
         rows.append(Field("Height", q(dp, "Elevation", "height")))
     rows.append(Field("Direction", enum(bld, "Direction", RELEASE_DIRECTIONS) or "-"))
-    rows.append(Field("Note", _note(ws, node) or "-"))   # user note, last item
-    return rows
+    return rows   # the user note is its own row after Bund (note()), not here
 
 
 def model_bund(ws: "Workspace", node: "Node", units=None) -> tuple[bool, list[Field]]:
@@ -918,7 +969,7 @@ def model_bund(ws: "Workspace", node: "Node", units=None) -> tuple[bool, list[Fi
     height = _f(pvp.attrs.get("BundHeight")) if pvp else None
     rad = math.sqrt(area / math.pi) if area is not None and area >= 0 else None
     rv = q(rad, "height")
-    return True, [Field("Bund Area", q(area, "area"), st(loc, "DikeArea")),
+    return True, [Field("Bund Area", q(area, "area")),   # not bolded (user call)
                   Field("Bund Height", q(height, "height"), st(pvp, "BundHeight")),
                   Field("Eq. Bund Rad.", rv + (" (derived)" if rv != "-" else ""))]
 
@@ -934,6 +985,50 @@ _DISCHARGE_FIELDS = [
     ("Liquid Fraction", "AvgLiquidFractions", "LiquidFractions", None),
     ("Duration of Discharge", "AvgReleaseDurations", "Durations", "time"),
 ]
+
+
+# A model's saved results live ONLY under wrapper children of these classes
+# (one wrapper per calculation x weather, e.g. "Jet Fire Summer Day Results";
+# payload classes all end in *Results). Verified across all 537 big-file
+# models: nothing result-like exists anywhere else. Wrappers carry PS
+# pointers to the Weather/ParameterSet/MaterialSet they were computed under.
+RESULT_WRAPPERS = ("Success", "NoResult")
+
+
+def result_wrappers(ws: "Workspace", node: "Node") -> list["Node"]:
+    """A Vessel/Source's result wrapper children (its entire saved results).
+    PHAST deletes these outright when an input changes without a re-run — it
+    never writes stale results (pinned by Sample_SavedResults, run+saved 8
+    wrappers, vs Sample_NoSavedResults, same file changed + saved without
+    re-running: zero wrappers, model RunState identical in both — RunState is
+    NOT the staleness signal, wrapper presence is)."""
+    return [ws.nodes[c] for c in ws.child_ids(node.id)
+            if ws.nodes[c].cls in RESULT_WRAPPERS]
+
+
+NON_DISCHARGE = "\x00non-discharge"   # strip-spec marker (see write_psu): drop
+                                      # every result wrapper EXCEPT the
+                                      # discharge ones — a Vessel's discharge
+                                      # calc depends only on P/T/inventory/
+                                      # leak size, so Height/Direction/Bund
+                                      # edits leave those results valid
+
+
+def is_discharge_wrapper(ws: "Workspace", wrapper: "Node") -> bool:
+    """True if a result wrapper holds the discharge calculation's results
+    (a DischargeResults payload, e.g. 'Pipe/Orifice <weather> Results')."""
+    return any(ws.nodes[i].cls == "DischargeResults"
+               for i in ws.subtree(wrapper.id))
+
+
+def wrapper_weather(ws: "Workspace", wrapper: "Node") -> str | None:
+    """The name of the Weather a result wrapper was computed under (its
+    `Weather` PS pointer -> that node's name), for per-weather result removal.
+    The wrapper's display name also embeds it ("Jet Fire Summer Day Results"),
+    but the pointer is the reliable key."""
+    wid = next((t for a, t in wrapper.refs if a == "Weather"), None)
+    n = ws.nodes.get(wid) if wid is not None else None
+    return n.name if n is not None else None
 
 
 def is_linked_source(ws: "Workspace", node: "Node") -> bool:
@@ -952,12 +1047,25 @@ def is_linked_source(ws: "Workspace", node: "Node") -> bool:
                 and "BurstPressure" in disp.attrs)
 
 
+def _fmt_field(val, quantity, units) -> str:
+    if val is None:
+        return "-"
+    if val <= NULL_SENTINEL:   # PHAST's null/stale marker — a stale Discharge
+        return "-"             # value renders like an absent one (user call;
+                               # Input-side staleness says "Unknown" instead)
+    if quantity is None:
+        return f"{val:.4g}"
+    conv, unit = units[quantity]
+    return f"{conv(val):.4g} {unit}"
+
+
 def model_discharge(ws: "Workspace", node: "Node", units=None) -> list[Field]:
     """Discharge (release) results for a Vessel/Source. Missing values show '-'.
 
     Vessels only carry these if the file was run and results saved; Sources have
-    them the majority of the time (they define the release directly). `units` is
-    a UNIT_SYSTEMS entry (default metric).
+    them the majority of the time (they define the release directly). For a
+    Source this is its FIRST discharge segment — the full per-segment view is
+    source_segments(). `units` is a UNIT_SYSTEMS entry (default metric).
     """
     if node.cls not in ("Vessel", "Source"):
         return []
@@ -971,14 +1079,188 @@ def model_discharge(ws: "Workspace", node: "Node", units=None) -> list[Field]:
     rows = []
     for label, v_attr, s_attr, quantity in _DISCHARGE_FIELDS:
         val = _f(holder.attrs.get(v_attr if is_vessel else s_attr)) if holder else None
-        if val is None:
-            rows.append(Field(label, "-"))
-        elif quantity is None:
-            rows.append(Field(label, f"{val:.4g}"))
-        else:
-            conv, unit = units[quantity]
-            rows.append(Field(label, f"{conv(val):.4g} {unit}"))
+        rows.append(Field(label, _fmt_field(val, quantity, units)))
     return rows
+
+
+def source_segments(ws: "Workspace", node: "Node", units=None) -> list[list[Field]]:
+    """Per-segment discharge Fields for a user-defined Source, one list per
+    discharge segment. A Source's Dispersion arrays are index-aligned, one
+    element per segment — usually one or two, uncapped (pinned by big-file
+    Source '010-009\\PCA' under '1-Horizontal Impingement': ReleaseRates
+    [44.66, 20.0]). Fields and their order come from SEGMENT_EDITS (mirrors
+    PHAST's segment table): State, Release Rate, Discharge Velocity,
+    Temperature (Dispersion.Temperatures — PHAST's "Final Temperature"),
+    Liquid Fraction, Duration. The Input section's Temperature/State mirror
+    segment 1. Vessels average their release into DischargeResults
+    (model_discharge) and return [] here.
+    """
+    if node.cls != "Source":
+        return []
+    units = units or DEFAULT_UNITS
+    disp = _child(ws, node.id, "Dispersion")
+    arrs = disp.arrays if disp else {}
+    n = max((len(arrs.get(a, ())) for a, _ in SEGMENT_EDITS.values()), default=0)
+
+    def el(attr, k):
+        v = arrs.get(attr, ())
+        return v[k] if k < len(v) else None
+    out = []
+    for k in range(n):
+        seg = []
+        for label, (attr, kind) in SEGMENT_EDITS.items():
+            raw = el(attr, k)
+            if kind == "state":
+                sv = (RELEASE_STATES.get(int(raw), f"code {raw}")
+                      if raw is not None else "-")
+                if raw is not None and disp.aflags.get(attr) == "1":
+                    sv = "Unknown"   # placeholder/stale phase (see model_inputs)
+                seg.append(Field(label, sv))
+            else:
+                seg.append(Field(label, _fmt_field(_f(raw), kind, units)))
+        out.append(seg)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Staged-object edits (the GUI's right-click "Edit…" in the New File column).
+# Materials are deliberately not editable. Display label -> (holder child
+# class or None = the node itself, attribute, kind); kind is a UNIT_SYSTEMS
+# quantity or one of: "direction"/"pasquill" (enum), "percent" (stored
+# fraction), "kw" (stored W/m², shown kW/m²), "note" (child Notes SA array).
+
+EDIT_ENUMS = {"direction": RELEASE_DIRECTIONS, "pasquill": PASQUILL,
+              "state": RELEASE_STATES}
+MODEL_EDITS = {
+    "Pressure":    ("Discharge", "Pressure", "pressure"),
+    "Temperature": ("Discharge", "Temperature", "temperature"),  # Vessel only:
+    # a Source's Temperature/State live per segment (SEGMENT_EDITS); its Input
+    # rows mirror segment 1 and are not directly editable.
+    "Leak Size":   ("Discharge", "HoleDiameter", "leak"),
+    # Mass/Volume (Vessel only — a Source has no Discharge child, so the
+    # lookup gates itself): editing one makes it the user-entered basis
+    # (state 7, bold); the GUI stales the other + the derived discharge
+    # Duration on save (see save_new's dependent handling).
+    "Mass":        ("Discharge", "Inventory", "mass"),
+    "Volume":      ("Discharge", "VolumeInventory", "volume"),
+    "Height":      ("DischargeParameters", "Elevation", "height"),
+    "Direction":   ("Building", "Direction", "direction"),
+    "Bund Area":   ("LocationData", "DikeArea", "area"),
+    "Bund Height": ("PoolVapnParameters", "BundHeight", "height"),
+    "Note":        (None, "Notes", "note"),
+}
+# One discharge segment of a Source (addressed "Segment N · <label>"): the
+# Dispersion arrays ARE the release definition, so all six are editable.
+# kind None = dimensionless (plain number). Insertion order = the segment's
+# display order, mirroring PHAST's own segment table.
+SEGMENT_EDITS = {
+    "State":                 ("PhaseCodes", "state"),
+    "Release Rate":          ("ReleaseRates", "rate"),
+    "Discharge Velocity":    ("Velocities", "velocity"),
+    "Temperature":           ("Temperatures", "temperature"),
+    "Liquid Fraction":       ("LiquidFractions", None),
+    "Duration of Discharge": ("Durations", "time"),
+}
+WEATHER_EDITS = {
+    "Wind Speed":               (None, "WindSpeed", "wind"),
+    "Atmospheric Temperature":  ("WeatherParameters", "AtmosTemp", "temperature"),
+    "Relative Humidity":        ("WeatherParameters", "Humidity", "percent"),
+    "Solar Radiation Flux":     ("WeatherParameters", "SolarFlux", "kw"),
+    "Pasquill Stability":       (None, "PasqIndex", "pasquill"),
+    "Surface Temp. Dispersion": ("WeatherParameters", "SurfaceTemp", "temperature"),
+    "Surface Temp. Pool":       ("WeatherParameters", "BundTemp", "temperature"),
+    "Note":                     (None, "Notes", "note"),
+}
+
+
+def edit_spec(ws: "Workspace", node: "Node", label: str):
+    """Where an editable display field lives: (target node, attr, kind, elem)
+    or None when the field isn't editable on this node (not in the tables, or
+    its backing attribute doesn't exist — e.g. Bund fields on a model without
+    a bund; v1 edits values, it doesn't add features/segments). For a Note the
+    target is the child Notes node, or None when the object has none yet —
+    still editable; the writer synthesizes the child (block shape pinned by
+    Sample_Notes.PSU). `elem` addresses one element of an array attribute:
+    a composite label "Segment N · <field>" on a Source resolves to element
+    N-1 of the Dispersion array (SEGMENT_EDITS); scalar fields get None."""
+    if node.cls == "Source" and label.startswith("Segment "):
+        num, _, rest = label[len("Segment "):].partition(" · ")
+        spec = SEGMENT_EDITS.get(rest)
+        disp = _child(ws, node.id, "Dispersion")
+        if spec and num.isdigit() and disp is not None:
+            attr, kind = spec
+            k = int(num) - 1
+            if 0 <= k < len(disp.arrays.get(attr, ())):
+                return (disp, attr, kind, k)
+        return None
+    table = (MODEL_EDITS if node.cls in ("Vessel", "Source")
+             else WEATHER_EDITS if node.cls == "Weather" else None)
+    if table is None or label not in table:
+        return None
+    child, attr, kind = table[label]
+    if kind == "note":
+        return (_child(ws, node.id, "Notes"), "Notes", "note", None)
+    t = _child(ws, node.id, child) if child else node
+    if label == "Bund Area":
+        # editable even when the source has NO bund: DikeArea doesn't exist on
+        # a bund-less LocationData (pinned by Sample_Bund's NoBund vessel) —
+        # the writer inserts the attribute and the GUI flips Dike -> 1
+        return (t, attr, kind, None) if t is not None else None
+    if t is None or attr not in t.attrs:
+        return None
+    return (t, attr, kind, None)
+
+
+def edit_entry(value, kind, units) -> tuple[str, str]:
+    """(numeric text, unit suffix) prefilling the edit dialog for a numeric
+    kind. kind None = dimensionless (e.g. Liquid Fraction)."""
+    if kind is None:
+        return (f"{value:.6g}", "")
+    if kind == "percent":
+        return (f"{value * 100:.6g}", "%")
+    if kind == "kw":
+        return (f"{value / 1000:.6g}", "kW/m²")
+    conv, label = units[kind]
+    return (f"{conv(value):.6g}", label)
+
+
+def edit_to_si(text: str, kind, units):
+    """Dialog text -> the stored value (SI float, enum int code, or note str).
+    Raises ValueError on bad input. Unit conversions are inverted numerically —
+    every UNIT_SYSTEMS conversion is affine."""
+    if kind in EDIT_ENUMS:
+        inv = {v: k for k, v in EDIT_ENUMS[kind].items()}
+        if text not in inv:
+            raise ValueError(f"unknown {kind} {text!r}")
+        return inv[text]
+    if kind == "note":
+        return str(text)
+    x = float(text)
+    if kind is None:
+        return x
+    if kind == "percent":
+        return x / 100
+    if kind == "kw":
+        return x * 1000
+    conv, _ = units[kind]
+    b = conv(0.0)
+    return (x - b) / (conv(1.0) - b)
+
+
+def edit_display(value, kind, units) -> str:
+    """A stored edit rendered the way the field views would show it."""
+    if kind in EDIT_ENUMS:
+        return EDIT_ENUMS[kind].get(int(value), f"code {int(value)}")
+    if kind == "note":
+        return " ".join(str(value).splitlines()).strip() or "-"
+    if kind is None:
+        return f"{value:.4g}"
+    if kind == "percent":
+        return f"{value * 100:.1f}%"
+    if kind == "kw":
+        return f"{value / 1000:.4g} kW/m²"
+    conv, label = units[kind]
+    return f"{conv(value):.4g} {label}"
 
 
 def read_block(path: str, node: Node) -> list[str]:
@@ -1008,8 +1290,9 @@ def _sniff_sep(path: str) -> str:
         return "\r\n" if b"\r\x00\n\x00" in f.read(4096) else "\n"
 
 
-def _collect_blocks(ws: "Workspace", ids) -> dict[int, list[str]]:
-    """Exact source lines of many blocks in one streaming pass of ws.path."""
+def _collect_blocks(ws: "Workspace", ids, tick=None) -> dict[int, list[str]]:
+    """Exact source lines of many blocks in one streaming pass of ws.path.
+    `tick()` is called once per block collected (write_psu's progress)."""
     spans = sorted((ws.nodes[i].line0, ws.nodes[i].line1, i) for i in set(ids))
     out: dict[int, list[str]] = {}
     k, cur = 0, None
@@ -1024,6 +1307,8 @@ def _collect_blocks(ws: "Workspace", ids) -> dict[int, list[str]]:
         if idx >= spans[k][1]:
             cur = None
             k += 1
+            if tick is not None:
+                tick()
     return out
 
 
@@ -1053,8 +1338,88 @@ def _transform_block(lines, new_id, resolve, parent_override=None, rename=None):
     return out
 
 
+def _fmt_val(typ: str, v) -> str:
+    """A value in the file's own notation: doubles as %.15e with a 3-digit
+    exponent (the MSVC style every PSU uses, e.g. 8.963184360000000e+005),
+    ints plain, strings as-is."""
+    if typ in ("DS", "DA"):
+        m, e = f"{float(v):.15e}".split("e")
+        return f"{m}e{e[0]}{int(e[1:]):03d}"
+    if typ in ("IS", "IA"):
+        return str(int(v))
+    return str(v)
+
+
+NULL_SENTINEL = -9.95e36   # PHAST's null/unpopulated stored-value marker
+                           # (pinned by Sample_NullVesselSource's Dispersion)
+STALE = object()           # edit value: mark the attr null/stale instead of
+                           # setting it — state -> 1 (computed, recomputed on
+                           # use); a DS value becomes NULL_SENTINEL, an IS
+                           # (enum) keeps its value (the null sample's own
+                           # placeholder shape: PhaseCodes state 1)
+
+
+def _apply_edits(lines, ed: dict) -> list:
+    """Substitute staged edits into one block: the state code flips to 7
+    (user-specified, per the format's state-code semantics) and the value line
+    is replaced in the file's own number notation. A list value replaces an SA
+    array wholesale (Notes — its state code is kept, Sample_Notes shows 0);
+    a {element index: value} dict replaces those elements of a numeric array,
+    state kept (the array IS the stored data either way, e.g. a Source's
+    per-segment Dispersion arrays). A scalar edit whose attribute is NOT in
+    the block is appended before the closing '*' (int -> IS, float -> DS,
+    str -> SS): adding a bund inserts DikeArea, which a bund-less
+    LocationData doesn't carry (pinned by Sample_Bund; attribute order is
+    demonstrably free — Sample_Notes' own blocks vary it). A STALE value
+    marks a dependent attr null/stale (see STALE above) — an absent one is
+    left absent (absence already means unset, per the null sample)."""
+    out = list(lines[:2])
+    seen = set()
+    k = 2
+    while k < len(lines) and lines[k] != "*":
+        _, typ, attr = lines[k].split(" ", 2)
+        seen.add(attr)
+        if typ in SCALAR:
+            seg = lines[k:k + 3]
+            v = ed.get(attr)
+            if v is STALE and typ != "PS":
+                seg = [seg[0], "1",
+                       _fmt_val(typ, NULL_SENTINEL) if typ == "DS" else seg[2]]
+            elif v is not None and typ != "PS":
+                seg = [seg[0], "7", _fmt_val(typ, v)]
+            k += 3
+        else:
+            cnt = int(lines[k + 2])
+            seg = lines[k:k + 3 + cnt]
+            v = ed.get(attr)
+            if v is STALE and typ == "DA":   # null a derived array (e.g. a
+                # DischargeResults' AvgReleaseDurations after a Mass/Volume
+                # edit): state -> 1, every element the null sentinel
+                seg = [seg[0], "1", seg[2]] + \
+                      [_fmt_val(typ, NULL_SENTINEL)] * cnt
+            elif isinstance(v, dict):                 # {element index: value}
+                seg = list(seg)
+                for kk, vv in v.items():
+                    if 0 <= kk < cnt:
+                        seg[3 + kk] = _fmt_val(typ, vv)
+            elif isinstance(v, list):                 # wholesale (Notes)
+                seg = list(seg[:2]) + [str(len(v))] + [str(x) for x in v]
+            k += 3 + cnt
+        out += seg
+    for attr, v in ed.items():                        # insert missing scalars
+        if attr not in seen and v is not STALE \
+                and not isinstance(v, (list, dict)):
+            typ = "IS" if isinstance(v, int) else \
+                  "DS" if isinstance(v, float) else "SS"
+            out += [f"-A {typ} {attr}", "7", _fmt_val(typ, v)]
+    out += lines[k:]
+    return out
+
+
 def write_psu(out_path: str, name: str, template: "Workspace",
-              studies, materials, weathers, params=None) -> list[str]:
+              studies, materials, weathers, params=None,
+              edits=None, new_notes=None, renames=None,
+              strip_results=None, unfreeze=None, progress=None) -> list[str]:
     """Write a new workspace assembled from staged content.
 
     `template` supplies the scaffolding (global parameter sets, system/package,
@@ -1075,10 +1440,102 @@ def write_psu(out_path: str, name: str, template: "Workspace",
     weathers:  [(ws, weather_id)]
     params:    (ws, id) or None — v1 keeps the template's parameters either
                way; a foreign source only warns.
+    edits:     {(id(ws), node_id): {attr: value}} — staged-object edits applied
+               to that node's block wherever it lands (kept verbatim OR
+               grafted): state code -> 7, value rewritten (see _apply_edits;
+               a {element: value} dict edits array elements — per-segment
+               Source fields; a list replaces an SA array — Notes). A node
+               staged twice (kept + grafted copy) gets the edit in both.
+    new_notes: [(ws, owner_node_id, [text lines])] — synthesized child Notes
+               blocks for objects that have none (shape pinned by
+               Sample_Notes.PSU; ChildIndex = the owner's child count).
+    renames:   {(id(ws), node_id): new name} — rewrites that node's `-XO` line
+               wherever its block lands (kept verbatim OR grafted). Used for
+               staged Vessel/Source and Weather renames; a renamed *study*
+               needs no entry here — its container label flows in via
+               `studies` and routes through the graft rename (same as the
+               generated New Study). A **weather** rename is automatically
+               carried into the result-wrapper names that embed it (their
+               Weather PS pointer already follows the renamed node).
+    strip_results: which staged models lose saved-result wrappers
+               (Success/NoResult subtrees), exactly what PHAST does when
+               inputs change without a re-run (pinned by Sample_SavedResults
+               vs Sample_NoSavedResults). Either an iterable of
+               (id(ws), model_node_id) keys (drop ALL of that model's
+               wrappers), or a dict {key: spec} where spec is True (all) or
+               a set holding Weather NAMES (drop wrappers computed under
+               those weathers — the GUI's per-weather "Remove Results" and
+               value-edited staged weathers) and/or NON_DISCHARGE (drop all
+               wrappers EXCEPT the discharge ones — a Vessel whose
+               Height/Direction/Bund changed keeps its still-valid discharge
+               results). The GUI full-strips models whose discharge inputs
+               (P/T/Leak Size) were edited, any explicitly flagged via
+               "Remove Results", and Sources with any non-Note edit.
+    unfreeze:  chemical names forced to Unfrozen — their registry component's
+               DataItem children are dropped so PHAST fills the properties
+               from its install database at load (the exact shape of a
+               natively-unfrozen chemical; pinned by Sample_Frozen vs
+               Sample_Unfrozen, whose sole difference is those DataItems). A
+               chemical's registry data is shared by name, so this unfreezes
+               it for every material that uses it.
+    progress:  callback(done, total) fired every couple hundred blocks —
+               units are blocks collected from graft sources + blocks written
+               (the GUI's save bar).
 
     Returns a list of warnings. Only PHAST itself can prove the output valid.
     """
     warn: list[str] = []
+    edits = edits or {}
+    new_notes = new_notes or []
+    renames = dict(renames or {})             # copied: we augment it below
+    unfreeze = set(unfreeze or ())            # chemical names forced Unfrozen
+    if not isinstance(strip_results, dict):        # iterable of keys = strip all
+        strip_results = {k: True for k in (strip_results or ())}
+
+    # A weather rename carries through to the result-wrapper NAMES that embed
+    # it ("Jet Fire <weather> Results"). The wrappers' Weather PS pointer
+    # already follows the renamed node; only the display name would go stale.
+    staged_models = [(mws, mid) for _, _, _, ms in studies for (mws, mid) in ms]
+    for wws, wid in weathers:
+        new = renames.get((id(wws), wid))
+        old = wws.nodes[wid].name
+        if new is None or new == old:
+            continue
+        suffix = f"{old} Results"
+        for mws, mid in staged_models:
+            for wr in result_wrappers(mws, mws.nodes[mid]):
+                if wrapper_weather(mws, wr) == old:
+                    renames.setdefault(
+                        (id(mws), wr.id),
+                        wr.name[:len(wr.name) - len(suffix)] + f"{new} Results"
+                        if wr.name.endswith(suffix)
+                        else wr.name.replace(old, new))
+
+    def dropped_wrappers(ws, mid) -> set[int]:
+        """Result-wrapper root ids to drop from a model per its strip spec:
+        True = all; a set = weather names (only those weathers' wrappers)
+        and/or NON_DISCHARGE (every wrapper except the discharge ones)."""
+        spec = strip_results.get((id(ws), mid))
+        if not spec:
+            return set()
+        out = set()
+        for c in ws.child_ids(mid):
+            n = ws.nodes[c]
+            if n.cls not in RESULT_WRAPPERS:
+                continue
+            if spec is True \
+                    or (NON_DISCHARGE in spec
+                        and not is_discharge_wrapper(ws, n)) \
+                    or wrapper_weather(ws, n) in spec:
+                out.add(c)
+        return out
+
+    def model_ids(ws, mid):
+        """A staged model's subtree, minus the result wrappers being dropped."""
+        ids = ws.subtree(mid)
+        for c in dropped_wrappers(ws, mid):
+            ids -= ws.subtree(c)
+        return ids
     tn = template.nodes
 
     def tfirst(cls, parent=None):
@@ -1108,25 +1565,34 @@ def write_psu(out_path: str, name: str, template: "Workspace",
     per_ws_map: dict[int, dict[int, int]] = {}   # id(ws) -> {old id: new id}
     next_id = max(tn) + 1
 
-    def dfs(ws, root_id, skip_cls=()):
+    def dfs(ws, root_id, skip_cls=(), skip_ids=frozenset()):
         out, stack = [], [root_id]
         while stack:
             i = stack.pop()
-            if ws.nodes[i].cls in skip_cls and i != root_id:
-                continue
+            if i != root_id and (ws.nodes[i].cls in skip_cls or i in skip_ids):
+                continue          # skipping a node drops its whole subtree
             out.append(i)
             stack.extend(reversed(ws.child_ids(i)))
         return out
 
-    def add_graft(ws, root_id, parent_new, skip_cls=(), rename=None) -> int:
+    def add_graft(ws, root_id, parent_new, skip_cls=(), rename=None,
+                  skip_ids=frozenset()) -> int:
         nonlocal next_id
-        ids = dfs(ws, root_id, skip_cls)
-        m = per_ws_map.setdefault(id(ws), {})
+        ids = dfs(ws, root_id, skip_cls, skip_ids)
+        # Each graft gets its OWN id map — the same source subtree can be
+        # grafted twice (two generated studies both clone the template's donor
+        # Project) and a shared map would let the second overwrite the first,
+        # emitting duplicate node ids and orphaning the first study's models.
+        # The shared per-ws map keeps the FIRST mapping, for pointers from
+        # other grafts of the same source file.
+        shared = per_ws_map.setdefault(id(ws), {})
+        m = {}
         for i in ids:
             m[i] = next_id
+            shared.setdefault(i, next_id)
             next_id += 1
         grafts.append({"ws": ws, "ids": ids, "root": root_id,
-                       "parent": parent_new, "rename": rename})
+                       "parent": parent_new, "rename": rename, "map": m})
         return m[root_id]
 
     donor = tfirst("Project")
@@ -1165,9 +1631,10 @@ def write_psu(out_path: str, name: str, template: "Workspace",
             continue
         for mws, mid in models:
             if mws is template and mws.nodes[mid].parent == anchor:
-                keep_back |= template.subtree(mid)   # stays in its own study
+                keep_back |= model_ids(template, mid)   # stays in its own study
             else:
-                add_graft(mws, mid, anchor)
+                add_graft(mws, mid, anchor,
+                          skip_ids=dropped_wrappers(mws, mid))
 
     reg_pick: dict[str, tuple] = {}   # chemical -> (ws, comp id, frozen)
     for mws, sid in materials:
@@ -1193,10 +1660,19 @@ def write_psu(out_path: str, name: str, template: "Workspace",
                 warn.append(f"chemical {cname!r} is frozen in more than one "
                             "source; the first one's data was kept")
     for cname, (cws, cid, _f) in reg_pick.items():
+        # "force to Unfrozen": drop the registry component's DataItem children
+        # so PHAST fills the chemical from its install database at load — the
+        # exact shape of a natively-unfrozen chemical (pinned by Sample_Frozen
+        # vs Sample_Unfrozen: their sole difference is those DataItems).
+        drop = {c for c in cws.child_ids(cid)
+                if cws.nodes[c].cls == "DataItem"} if cname in unfreeze else set()
         if cws is template:
-            keep_back |= template.subtree(cid)
+            ids = template.subtree(cid)
+            for dd in drop:
+                ids -= template.subtree(dd)
+            keep_back |= ids
         elif reg is not None:
-            add_graft(cws, cid, reg.id)
+            add_graft(cws, cid, reg.id, skip_ids=drop)
         else:
             warn.append(f"chemical {cname!r}: template has no registry "
                         "ComponentFolder — its data was not carried")
@@ -1214,17 +1690,42 @@ def write_psu(out_path: str, name: str, template: "Workspace",
                     "(v1) — the template's parameters are kept")
 
     keep = (set(tn) - exclude) | keep_back
-    total = len(keep) + sum(len(g["ids"]) for g in grafts)
+    total = len(keep) + sum(len(g["ids"]) for g in grafts) + len(new_notes)
+    # progress units: graft blocks collected from their sources + blocks written
+    work = total + sum(len(g["ids"]) for g in grafts)
+    done_ct = [0]
 
-    # (class, name) index over kept template nodes, for out-of-graft pointers
+    def tick():
+        done_ct[0] += 1
+        if progress is not None and done_ct[0] % 256 == 0:
+            progress(done_ct[0], work)
+
+    # (class, name) index for pointers that leave a graft. Kept template nodes
+    # first (they win a name tie), then grafted nodes by their NEW id — so a
+    # pointer resolves by name to a staged node whether it was kept or grafted,
+    # from any source file. Without the grafted half, a grafted model's
+    # wrapper -> Weather pointer would go unresolved whenever its weather was
+    # staged from a *different* file than the model (hence grafted, not kept) —
+    # which is what made the warnings depend on copy order (order flips the
+    # template, and with it whether the weather is kept or grafted).
     extern: dict[tuple, int] = {}
     for i in keep:
         extern.setdefault((tn[i].cls, tn[i].name), i)
+    for g in grafts:
+        gmap = g["map"]
+        for i in g["ids"]:
+            n = g["ws"].nodes[i]
+            extern.setdefault((n.cls, n.name), gmap[i])
 
-    def resolver(ws):
+    def resolver(ws, gmap={}):
+        # gmap = the emitting graft's own ids (internal pointers stay inside
+        # THIS copy); the shared per-ws map covers pointers into other grafts
+        # from the same source file (first grafted copy wins).
         m = per_ws_map.get(id(ws), {})
 
         def res(tgt):
+            if tgt in gmap:
+                return gmap[tgt]
             if tgt in m:
                 return m[tgt]
             if ws is template and tgt in keep:
@@ -1244,7 +1745,7 @@ def write_psu(out_path: str, name: str, template: "Workspace",
     for wsid in blocks_by_ws:
         ws = next(g["ws"] for g in grafts if id(g["ws"]) == wsid)
         want = [i for g in grafts if g["ws"] is ws for i in g["ids"]]
-        blocks_by_ws[wsid] = _collect_blocks(ws, want)
+        blocks_by_ws[wsid] = _collect_blocks(ws, want, tick)
 
     # -- 3. stream the template through, then append the grafts -----------
     sep = _sniff_sep(template.path)
@@ -1282,13 +1783,20 @@ def write_psu(out_path: str, name: str, template: "Workspace",
                         if bl.startswith("-A IS NodeCount"):
                             blk[k + 2] = str(total)
                             break
+                ed = edits.get((id(template), node.id))
+                if ed:
+                    blk = _apply_edits(blk, ed)
+                rn = renames.get((id(template), node.id))
+                if rn is not None:
+                    blk[0] = f"-XO {rn}"
                 for bl in blk:
                     w(bl)
+                tick()
             w("*")
         for g in grafts:
             ws = g["ws"]
-            res = resolver(ws)
-            m = per_ws_map[id(ws)]
+            m = g["map"]
+            res = resolver(ws, m)
             blocks = blocks_by_ws[id(ws)]
             run_cls, run = None, []
             for i in g["ids"] + [None]:      # None flushes the last run
@@ -1305,10 +1813,34 @@ def write_psu(out_path: str, name: str, template: "Workspace",
                     run_cls, run = cls, []
                 if i is None:
                     break
-                run.append(_transform_block(
+                blk = _transform_block(
                     blocks[i], m[i], res,
                     parent_override=g["parent"] if i == g["root"] else None,
-                    rename=g["rename"] if i == g["root"] else None))
+                    rename=g["rename"] if i == g["root"] else None)
+                ed = edits.get((id(ws), i))
+                if ed:
+                    blk = _apply_edits(blk, ed)
+                rn = renames.get((id(ws), i))
+                if rn is not None:
+                    blk[0] = f"-XO {rn}"
+                run.append(blk)
+                tick()
+        if new_notes:   # notes added to objects that had none: synthesized
+            w(f"-XT Notes:{template.xt_base.get('Notes', 'PhastNode')} "
+              f"{len(new_notes)}")
+            for nws, owner, txt in new_notes:
+                res = resolver(nws)
+                # block shape + state codes pinned by Sample_Notes.PSU;
+                # ChildIndex is the 0-based sibling position = child count
+                for bl in (["-XO Notes", f"Node {next_id} 0 NoKey ",
+                            "-A PS Parent", "1", str(res(owner)),
+                            "-A SA Notes", "0", str(len(txt))] + list(txt) +
+                           ["-A IS RunState", "1", "5", "-A IS ChildIndex",
+                            "1", str(len(nws.child_ids(owner))), "*"]):
+                    w(bl)
+                next_id += 1
+                tick()
+            w("*")
     return warn
 
 
@@ -1320,9 +1852,13 @@ def _self_check():
     assert files, "no PSU file given and none in examples/"
     path = files[0]
     t = time.time()
-    ws = parse(path)
+    ticks = []
+    ws = parse(path, progress=lambda n, tot: ticks.append((n, tot)))
     dt = time.time() - t
     print(f"parsed {len(ws.nodes)} nodes from {path} in {dt:.1f}s")
+    if len(ws.nodes) >= 4096:   # progress callback fired with a sane total
+        assert ticks and ticks[-1][0] <= len(ws.nodes), ticks[-1:]
+        assert ticks[0][1] == 0 or ticks[0][1] >= len(ws.nodes) * 0.9, ticks[0]
 
     # tree integrity: every parent resolves, exactly one root, no cycles reachable
     assert ws.root == 1, ws.root
@@ -1396,6 +1932,35 @@ def _self_check():
         assert "PROPANE" not in frozen_chemicals(parse(uf)), "unfrozen sample should not be"
         print("  frozen-detection matches Sample_Frozen/Unfrozen.PSU ground truth")
 
+        # force-to-Unfrozen: write the frozen sample with unfreeze={PROPANE};
+        # the result must match the natively-unfrozen shape (0 registry
+        # DataItems) while keeping the streamType/composition intact
+        import tempfile
+        wfz = parse(fz)
+        prj = next(n for n in wfz.nodes.values() if n.cls == "Project")
+        st = wfz.by_class("streamType")[0]
+        tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_unfreeze.PSU")
+        warns = write_psu(
+            tmp, "Unfrozen", wfz,
+            [(prj.name, wfz, prj.id, [(wfz, m.id) for m in study_models(wfz, prj.id)])],
+            [(wfz, st.id)], [], unfreeze={"PROPANE"})
+        assert not warns, warns
+        w2 = parse(tmp)
+        assert frozen_chemicals(w2) == set(), "forced chemical must read Unfrozen"
+        reg2 = _registry_components(w2)["PROPANE"]
+        assert not any(w2.nodes[c].cls == "DataItem" for c in w2.child_ids(reg2.id))
+        # composition + streamType survive (only the DataItems were dropped)
+        st2 = find_material(w2, st.name)
+        assert st2 is not None and components(w2, st2) == components(wfz, st)
+        # not passing unfreeze keeps it frozen
+        write_psu(tmp, "StillFrozen", wfz,
+                  [(prj.name, wfz, prj.id, [(wfz, m.id) for m in study_models(wfz, prj.id)])],
+                  [(wfz, st.id)], [])
+        assert "PROPANE" in frozen_chemicals(parse(tmp))
+        os.remove(tmp)
+        print("  force-to-Unfrozen drops registry DataItems (matches "
+              "Sample_Unfrozen shape); composition preserved")
+
     # material equality: Sample_FrozenModified = Sample_Frozen with only the
     # laminar burning velocity edited (0.464 -> 0.6) — the one pinned diff
     fm = os.path.join(d, "Sample_FrozenModified.PSU")
@@ -1412,6 +1977,31 @@ def _self_check():
         assert abs(sb["chemicals"]["PROPANE"]["laminarBurningVelocity"][1][0] - 0.6) < 1e-9
         print("  equality engine: laminarBurningVelocity is the only PROPANE diff "
               "(Sample_Frozen vs Sample_FrozenModified)")
+
+    # unfrozen-both classification: method/property differences are install
+    # artifacts (notes), NOT conflicts — but composition still conflicts, and a
+    # frozen material's method difference stays a conflict. (Synthetic, so the
+    # rule is pinned without needing the two large files.)
+    ua = {"composition": {"X": 1.0}, "chemicals": {"X": None},
+          "methods": {"m1": "a", "m2": "b"}, "properties": {"p1": (1.0,)}}
+    ub = {"composition": {"X": 1.0}, "chemicals": {"X": None},
+          "methods": {"m1": "a"}, "properties": {}}          # fewer methods, no props
+    c, v, n = signature_diff(ua, ub)
+    assert c == [], c                                        # no hard conflict
+    assert any("m2" in x for x in n) and any("p1" in x for x in n), n
+    assert _all_unfrozen(ua) and not _all_unfrozen(
+        {"chemicals": {"X": {"d": ("e", (1.0,))}}})
+    # composition difference is a conflict even when both are unfrozen
+    c2, _, _ = signature_diff(ua, {**ub, "composition": {"X": 2.0}})
+    assert any(x.startswith("component ") for x in c2), c2
+    # frozen on both sides -> a method difference IS a conflict
+    fa = {"composition": {"X": 1.0}, "chemicals": {"X": {"d": ("eq", (1.0,))}},
+          "methods": {"m1": "a", "m2": "b"}, "properties": {}}
+    fb = {**fa, "methods": {"m1": "a"}}
+    cf, _, _ = signature_diff(fa, fb)
+    assert any(x.startswith("method ") for x in cf), cf
+    print("  equality engine: unfrozen-both method/property diffs are notes, "
+          "not conflicts (composition + frozen coeffs stay conflicts)")
 
     # stored Property values (calculated, saved frozen or not) -> the notes tier
     mb = os.path.join(d, "Sample_MoleMassBasis.PSU")
@@ -1552,6 +2142,24 @@ def _self_check():
         assert abs(parse(ff).mw_by_component.get("PROPANE", 0) - 44.0965) < 0.01
         print("  molecular weight captured for frozen chemical (PROPANE = 44.10)")
 
+    # null/unset display: the -9.95e+36 sentinel and a placeholder (state 1)
+    # phase render "Unknown"; absent scalars stay "-"
+    nv = os.path.join(d, "Sample_NullVesselSource.PSU")
+    if os.path.exists(nv):
+        wn = parse(nv)
+        src = next(n for n in wn.nodes.values() if n.cls == "Source")
+        ves = next(n for n in wn.nodes.values() if n.cls == "Vessel")
+        mi = {f.label: f.value for f in model_inputs(wn, src)}
+        assert mi["State"] == "Unknown" and mi["Temperature"] == "Unknown", mi
+        seg = {f.label: f.value for f in source_segments(wn, src)[0]}
+        # Discharge-tree staleness reads "-" (user call); State keeps "Unknown"
+        assert seg["Release Rate"] == "-" and seg["State"] == "Unknown", seg
+        mi = {f.label: f.value for f in model_inputs(wn, ves)}
+        assert mi["Pressure"] == "-" and mi["Temperature"] == "-", mi
+        assert mi["State"] == "Liquid", mi   # fresh vessel: PhaseCode 7/1
+        print("  null/unset display: sentinel + placeholder state -> Unknown "
+              "(Sample_NullVesselSource)")
+
     # bund decoding: vessel 'Bund' (123 m², 0.5 m) vs 'NoBund'
     bnd = os.path.join(d, "Sample_Bund.PSU")
     if os.path.exists(bnd):
@@ -1560,13 +2168,92 @@ def _self_check():
         yes, f = model_bund(w, vs["Bund"])
         assert yes and [x.value for x in f[:2]] == ["123 m²", "0.5 m"], f
         assert f[2].value == f"{math.sqrt(123 / math.pi):.4g} m (derived)", f[2]
-        assert f[0].state == "input" and f[1].state == "input", f
+        # Bund Area deliberately not bolded (user call); Bund Height still is
+        assert f[0].state == "" and f[1].state == "input", f
         no, f0 = model_bund(w, vs["NoBund"])
         assert not no and all(x.value == "-" for x in f0), f0
         ff = {x.label: x.value for x in model_bund(w, vs["Bund"], _FACET_UNITS)[1]}
         assert ff["Bund Area"] == "1324 ft²", ff   # 123 m² in ft²
         print("  bund decoding matches Sample_Bund.PSU (Dike/DikeArea + BundHeight; "
               "Eq. radius derived; 123 m² = 1324 ft²)")
+
+        # edit layer: spec resolution + gating (bund fields need a bund;
+        # materials and derived fields are never editable)
+        t, attr, kind, elem = edit_spec(w, vs["Bund"], "Bund Area")
+        assert (t.cls, attr, kind, elem) == ("LocationData", "DikeArea", "area", None)
+        # a bund-less model IS editable — that's how a bund gets added
+        # (the GUI gates Bund Height on the area being staged first)
+        assert edit_spec(w, vs["NoBund"], "Bund Area")[1] == "DikeArea"
+        assert edit_spec(w, vs["NoBund"], "Bund Height")[1] == "BundHeight"
+        assert edit_spec(w, vs["Bund"], "Pressure")[1] == "Pressure"
+        assert edit_spec(w, vs["Bund"], "Material") is None
+        assert edit_spec(w, vs["Bund"], "Eq. Bund Rad.") is None
+        assert edit_spec(w, vs["Bund"], "Note")[1] == "Notes"
+        wxn = next((n for n in w.nodes.values() if n.cls == "Weather"), None)
+        if wxn is not None:
+            assert edit_spec(w, wxn, "Pasquill Stability")[0] is wxn
+            assert edit_spec(w, wxn, "Atmospheric Temperature")[0].cls == \
+                "WeatherParameters"
+        print("  edit specs resolve (bund addable, materials excluded)")
+
+        # adding a bund to a bund-less model (write round-trip): Dike -> 1,
+        # DikeArea INSERTED (absent on NoBund — pinned above), BundHeight set
+        import tempfile
+        prjb = next(n for n in w.nodes.values() if n.cls == "Project")
+        loc = _child(w, vs["NoBund"].id, "LocationData")
+        pvp = _child(w, vs["NoBund"].id, "PoolVapnParameters")
+        assert "DikeArea" not in loc.attrs, "NoBund must lack DikeArea"
+        tmpb = os.path.join(tempfile.gettempdir(), "psu_selfcheck_bund.PSU")
+        warns = write_psu(
+            tmpb, "BundAdd", w,
+            [(prjb.name, w, prjb.id,
+              [(w, m.id) for m in study_models(w, prjb.id)])],
+            [(w, st.id) for st in w.by_class("streamType")],
+            [(w, x.id) for x in w.by_class("Weather")
+             if w.nodes[x.parent].cls == "WeatherFolder"],
+            edits={(id(w), loc.id): {"Dike": 1, "DikeArea": 200.0},
+                   (id(w), pvp.id): {"BundHeight": 0.7}})
+        assert not warns, warns
+        w2 = parse(tmpb)
+        nb2 = find_model(w2, "NoBund", prjb.name)
+        yes2, f2 = model_bund(w2, nb2)
+        assert yes2 and [x.value for x in f2[:2]] == ["200 m²", "0.7 m"], f2
+        l2 = _child(w2, nb2.id, "LocationData")
+        assert l2.aflags["DikeArea"] == "7" and l2.attrs["Dike"] == "1"
+        yes3, f3 = model_bund(w2, find_model(w2, "Bund", prjb.name))
+        assert yes3 and f3[0].value == "123 m²", "existing bund untouched"
+        os.remove(tmpb)
+        print("  bund added to a bund-less model (Dike=1, DikeArea inserted, "
+              "height set) — round-trips")
+
+    # edit conversions: every numeric quantity round-trips through both unit
+    # systems (affine inversion); enums map name <-> code; file number style
+    for u in UNIT_SYSTEMS.values():
+        for q in ("pressure", "temperature", "leak", "height", "area", "wind"):
+            disp = u[q][0](123.45)
+            assert abs(edit_to_si(f"{disp:.10g}", q, u) - 123.45) < 1e-6, (q, disp)
+    assert edit_to_si("Horizontal Impingement", "direction", DEFAULT_UNITS) == 4
+    assert edit_display(4, "direction", DEFAULT_UNITS) == "Horizontal Impingement"
+    assert edit_to_si("F", "pasquill", DEFAULT_UNITS) == 9
+    assert edit_to_si("64", "percent", DEFAULT_UNITS) == 0.64
+    assert edit_display(0.64, "percent", DEFAULT_UNITS) == "64.0%"
+    assert edit_to_si("0.5", "kw", DEFAULT_UNITS) == 500.0
+    assert edit_display(500.0, "kw", DEFAULT_UNITS) == "0.5 kW/m²"
+    assert edit_entry(500000.0, "pressure", DEFAULT_UNITS) == ("5", "barg")
+    assert edit_to_si("Vapor", "state", DEFAULT_UNITS) == 0
+    assert edit_display(2, "state", DEFAULT_UNITS) == "2-Phase"
+    assert edit_to_si("0.42", None, DEFAULT_UNITS) == 0.42     # dimensionless
+    assert edit_display(0.42, None, DEFAULT_UNITS) == "0.42"
+    assert edit_entry(0.42, None, DEFAULT_UNITS) == ("0.42", "")
+    assert _fmt_val("DS", 896318.436) == "8.963184360000000e+005"
+    assert _fmt_val("DS", 1e-5) == "1.000000000000000e-005"
+    assert _fmt_val("IS", 4) == "4"
+    try:
+        edit_to_si("sideways", "direction", DEFAULT_UNITS)
+        raise AssertionError("bad enum text must raise")
+    except ValueError:
+        pass
+    print("  edit conversions round-trip (units, enums, %.15e file style)")
 
     # writer round-trip: strip + re-include everything from one sample, write,
     # reparse, and compare the curated outline (PHAST is the real validator)
@@ -1580,8 +2267,12 @@ def _self_check():
         plan_wx = [(w, x.id) for x in w.by_class("Weather")
                    if w.nodes[x.parent].cls == "WeatherFolder"]
         tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_out.PSU")
-        warns = write_psu(tmp, "SelfCheckOut", w, plan_studies, plan_mats, plan_wx)
+        wticks = []
+        warns = write_psu(tmp, "SelfCheckOut", w, plan_studies, plan_mats,
+                          plan_wx, progress=lambda n, t: wticks.append((n, t)))
         assert not warns, warns
+        if len(w.nodes) >= 512:   # write progress fired, done never exceeds total
+            assert wticks and all(n <= t for n, t in wticks), wticks[-3:]
         w2 = parse(tmp)
         assert all(n.parent in w2.nodes for n in w2.nodes.values()
                    if n.parent is not None), "dangling Parent after write"
@@ -1600,6 +2291,129 @@ def _self_check():
         os.remove(tmp)
         print("  writer round-trip: outline, materials, frozen set and model "
               "inputs survive write+reparse")
+
+        # regression: TWO generated studies both clone the template's donor
+        # Project — a shared graft id map let the second clone overwrite the
+        # first's new ids, emitting duplicate node ids and orphaning the first
+        # study's models (found via a real save: renamed New Study "00" +
+        # Add Study "01")
+        mg = study_models(w, prj.id)[0]
+        plan2 = [("Gen A", None, None, [(w, mg.id)]),
+                 ("Gen B", None, None, [(w, mg.id)])]
+        warns = write_psu(tmp, "TwoGen", w, plan2, plan_mats, plan_wx)
+        assert not warns, warns
+        w2 = parse(tmp)
+        for sname in ("Gen A", "Gen B"):
+            p2 = next((n for n in w2.nodes.values()
+                       if n.cls == "Project" and n.name == sname), None)
+            assert p2 is not None, f"study {sname} missing after write"
+            assert [x.name for x in study_models(w2, p2.id)] == [mg.name], sname
+        os.remove(tmp)
+        print("  two generated studies keep distinct ids and their models "
+              "(per-graft id maps)")
+
+        # staged edits on the KEPT (verbatim) path: values rewritten in file
+        # notation, state -> 7, and a Notes child synthesized where none was
+        m0 = study_models(w, prj.id)[0]
+        disc0 = _child(w, m0.id, "Discharge")
+        dp0 = _child(w, m0.id, "DischargeParameters")
+        assert _child(w, m0.id, "Notes") is None, "sample model should have no note"
+        # a P/T edit stales the dependents (what the GUI stages): PhaseCode
+        # keeps its value at state 1; the computed inventory basis gets the
+        # null sentinel; the user-entered basis is untouched
+        ed = {(id(w), disc0.id): {"Pressure": 250000.0,
+                                  "PhaseCode": STALE,
+                                  "VolumeInventory": STALE},
+              (id(w), dp0.id): {"Elevation": 2.5}}
+        nn = [(w, m0.id, ["added by self-check"])]
+        rn = {(id(w), m0.id): "Renamed Kept"}
+        wx0 = next((x for x in w.by_class("Weather")
+                    if w.nodes[x.parent].cls == "WeatherFolder"), None)
+        if wx0 is not None:
+            rn[(id(w), wx0.id)] = "Renamed Weather"
+        warns = write_psu(tmp, "EditOut", w, plan_studies, plan_mats, plan_wx,
+                          edits=ed, new_notes=nn, renames=rn)
+        assert not warns, warns
+        w2 = parse(tmp)
+        if wx0 is not None:   # weather renamed on the kept path
+            names2 = [x.name for x in w2.by_class("Weather")]
+            assert "Renamed Weather" in names2 and wx0.name not in names2, names2
+        assert find_model(w2, m0.name, prj.name) is None, "old name must be gone"
+        m2 = find_model(w2, "Renamed Kept", prj.name)
+        d2, p2 = _child(w2, m2.id, "Discharge"), _child(w2, m2.id, "DischargeParameters")
+        assert abs(float(d2.attrs["Pressure"]) - 250000.0) < 1e-6
+        assert d2.aflags["Pressure"] == "7"
+        assert abs(float(p2.attrs["Elevation"]) - 2.5) < 1e-12
+        assert p2.aflags["Elevation"] == "7"
+        assert _note(w2, m2) == "added by self-check"
+        # staled dependents: PhaseCode kept its value at state 1 (-> State
+        # "Unknown"); the computed inventory basis is the null sentinel
+        # (-> "Unknown"); the user-entered basis untouched
+        assert d2.aflags["PhaseCode"] == "1"
+        assert d2.attrs["PhaseCode"] == disc0.attrs["PhaseCode"]
+        assert d2.aflags["VolumeInventory"] == "1"
+        assert float(d2.attrs["VolumeInventory"]) <= NULL_SENTINEL
+        assert d2.attrs["Inventory"] == disc0.attrs["Inventory"]
+        assert d2.aflags["Inventory"] == "7"
+        mi2 = {f.label: f for f in model_inputs(w2, m2)}
+        assert mi2["State"].value == "Unknown", mi2["State"]
+        assert mi2["Volume"].value == "Unknown", mi2["Volume"]
+        assert mi2["Mass"].value != "Unknown" and mi2["Mass"].state == "input"
+        # untouched siblings keep their values
+        others = [m for m in study_models(w, prj.id) if m.id != m0.id]
+        for m in others:
+            m2b = find_model(w2, m.name, prj.name)
+            assert [f.value for f in model_inputs(w2, m2b)] == \
+                   [f.value for f in model_inputs(w, m)]
+        os.remove(tmp)
+        print("  staged edits survive the kept path (state 7, %.15e, note added)")
+
+    # staged edits on the GRAFT path + array element 0 (a Source's
+    # Dispersion.Temperatures) — graft the source model into the empty skeleton
+    sm0 = os.path.join(d, "Sample_Source.PSU")
+    es0 = os.path.join(d, "Sample_EmptyStudy.PSU")
+    if os.path.exists(sm0) and os.path.exists(es0):
+        import tempfile
+        w = parse(sm0)
+        we = parse(es0)
+        src = next(n for n in w.nodes.values() if n.cls == "Source")
+        prj = next(n for n in w.nodes.values() if n.cls == "Project")
+        # a Source's Input Temperature/State mirror segment 1 — not directly
+        # editable; the per-segment composite labels are
+        assert edit_spec(w, src, "Temperature") is None
+        assert edit_spec(w, src, "State") is None
+        t, attr, kind, elem = edit_spec(w, src, "Segment 1 · Temperature")
+        assert (t.cls, attr, kind, elem) == \
+            ("Dispersion", "Temperatures", "temperature", 0)
+        assert edit_spec(w, src, "Segment 2 · Temperature") is None, \
+            "only 1 segment — elements can't be added"
+        assert edit_spec(w, src, "Segment 1 · State")[2] == "state"
+        assert edit_spec(w, src, "Segment 1 · Liquid Fraction")[2] is None
+        st = material_of(w, src)
+        tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_edit.PSU")
+        warns = write_psu(
+            tmp, "GraftEdit", we,
+            [(prj.name, w, prj.id, [(w, src.id)])],
+            [(w, st.id)] if st is not None else [], [],
+            edits={(id(w), t.id): {attr: {0: 300.0}, "PhaseCodes": {0: 0}}},
+            new_notes=[(w, src.id, ["graft note"])],
+            renames={(id(w), src.id): "Renamed Source"})
+        assert not warns, warns
+        w2 = parse(tmp)
+        assert find_model(w2, src.name, prj.name) is None, "old name must be gone"
+        s2 = find_model(w2, "Renamed Source", prj.name)
+        disp2 = _child(w2, s2.id, "Dispersion")
+        assert abs(float(disp2.attrs["Temperatures"]) - 300.0) < 1e-12
+        assert disp2.arrays["PhaseCodes"][0] == "0"
+        # the Input rows inherit the edited segment-1 values
+        inp2 = {f.label: f.value for f in model_inputs(w2, s2)}
+        assert inp2["Temperature"] == "26.85 °C" and inp2["State"] == "Vapor", inp2
+        assert _note(w2, s2) == "graft note"
+        n2 = _child(w2, s2.id, "Notes")
+        assert n2 is not None and n2.parent == s2.id
+        os.remove(tmp)
+        print("  staged edits survive the graft path (array element 0, "
+              "synthesized note re-anchored)")
 
     # writer, hardest case: every staged item is a cross-file graft into the
     # empty default skeleton (Sample_EmptyStudy = fresh PHAST file)
@@ -1660,16 +2474,18 @@ def _self_check():
         assert amb["Pressure"] == "Ambient", amb
         print("  saturated-liquid / ambient-pressure annotations match sample")
 
-    # notes: last Input field on a Vessel/Source, and last Material row on a mixture
+    # notes: a Vessel/Source note is its own row (after Bund in the GUI, via
+    # note()), and the mixture note is the last Material row
     nt = os.path.join(d, "Sample_Notes.PSU")
     if os.path.exists(nt):
         w = parse(nt)
         m = next(n for n in w.nodes.values() if n.cls in ("Vessel", "Source"))
-        inp = model_inputs(w, m)
-        assert inp[-1].label == "Note" and inp[-1].value == "This is a Vessel/Source style note", inp[-1]
+        assert note(w, m) == "This is a Vessel/Source style note"
+        assert all(f.label != "Note" for f in model_inputs(w, m)), \
+            "the note is not an Input field anymore"
         matrows = model_material(w, m)[1]
         assert matrows[-1] == ("Note", "Mixture note"), matrows[-1]
-        print("  notes: Vessel/Source note (last Input) + mixture note (last Material row)")
+        print("  notes: Vessel/Source note (own row) + mixture note (last Material row)")
 
     # weather fields: order (Note last), units, and decodings
     wx = {w.name: {f.label: f.value for f in weather_fields(ws, w)}
@@ -1723,8 +2539,24 @@ def _self_check():
             m = next(n for n in w.nodes.values() if n.cls == cls)
             dg = {f.label: f.value for f in model_discharge(w, m)}
             assert dg["Release Rate"].endswith("kg/s") and dg["Release Rate"] != "-", (cls, dg)
-        assert is_linked_source(w, next(n for n in w.nodes.values() if n.cls == "Source"))
-        print("  discharge results resolve for linked Vessel + Source")
+        src1 = next(n for n in w.nodes.values() if n.cls == "Source")
+        assert is_linked_source(w, src1)
+        # a single-segment Source: one segment; the four discharge fields
+        # equal the flat view, plus its own Temperature/State (= Input's);
+        # field order = SEGMENT_EDITS (mirrors PHAST's segment table)
+        segs1 = source_segments(w, src1)
+        assert len(segs1) == 1, len(segs1)
+        assert [f.label for f in segs1[0]] == list(SEGMENT_EDITS), segs1[0]
+        sd1 = {f.label: f.value for f in segs1[0]}
+        for f in model_discharge(w, src1):
+            assert sd1[f.label] == f.value, (f.label, sd1[f.label], f.value)
+        inp1 = {f.label: f.value for f in model_inputs(w, src1)}
+        assert sd1["Temperature"] == inp1["Temperature"]
+        assert sd1["State"] == inp1["State"]
+        assert source_segments(w, next(n for n in w.nodes.values()
+                                       if n.cls == "Vessel")) == []
+        print("  discharge results resolve for linked Vessel + Source "
+              "(Source = 1 segment incl. Temperature/State)")
     sm = os.path.join(d, "Sample_Source.PSU")
     if os.path.exists(sm):
         w = parse(sm)
@@ -1734,6 +2566,212 @@ def _self_check():
     dg = {f.label: f.value for f in model_discharge(ws, ws.nodes[8895])}
     assert all(v == "-" for v in dg.values()), dg
     print("  discharge results show '-' when not run/saved")
+
+    # multi-segment Source (big-file ground truth, user-pinned 2026-07-10):
+    # '010-009\PCA' under '1-Horizontal Impingement' has two discharge
+    # segments, release rates 44.66 and 20.0
+    ms = find_model(ws, "010-009\\PCA", "1-Horizontal Impingement")
+    if ms is not None:
+        segs = source_segments(ws, ms)
+        assert len(segs) == 2, len(segs)
+        assert all([f.label for f in s] == list(SEGMENT_EDITS) for s in segs)
+        sd = [{f.label: f.value for f in s} for s in segs]
+        r1, r2 = (float(d["Release Rate"].split()[0]) for d in sd)
+        assert abs(r1 - 44.66) < 0.01 and abs(r2 - 20.0) < 0.01, (r1, r2)
+        for f in model_discharge(ws, ms):   # flat view = segment 1
+            assert sd[0][f.label] == f.value, (f.label, sd[0][f.label], f.value)
+        # per-segment Temperature/State (both segments 2-Phase at the same T)
+        assert sd[0]["Temperature"] == sd[1]["Temperature"] != "-"
+        assert sd[0]["State"] == sd[1]["State"] == "2-Phase", sd[0]["State"]
+        print(f"  multi-segment Source: {ms.name!r} -> 2 segments "
+              f"({r1} / {r2} kg/s, own Temperature/State)")
+        # the segments survive a cross-file graft, and a per-segment edit
+        # lands only in its element (material left behind on purpose — GUID
+        # links are strings, and skipping the system subtree keeps the block
+        # collection pass short)
+        if os.path.exists(es):
+            import tempfile
+            we = parse(es)
+            prj = next(n for n in ws.by_class("Project")
+                       if n.name == "1-Horizontal Impingement")
+            disp_ms = _child(ws, ms.id, "Dispersion")
+            tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_seg.PSU")
+            write_psu(tmp, "SegOut", we,
+                      [(prj.name, ws, prj.id, [(ws, ms.id)])], [], [],
+                      edits={(id(ws), disp_ms.id): {"ReleaseRates": {1: 25.0}}})
+            w2 = parse(tmp)
+            ms2 = find_model(w2, ms.name, prj.name)
+            assert ms2 is not None
+            segs2 = source_segments(w2, ms2)
+            sd2 = [{f.label: f.value for f in s} for s in segs2]
+            assert abs(float(sd2[1]["Release Rate"].split()[0]) - 25.0) < 0.01
+            assert segs2[0] == segs[0], "segment 1 untouched"
+            assert {k: v for k, v in sd2[1].items() if k != "Release Rate"} == \
+                   {k: v for k, v in sd[1].items() if k != "Release Rate"}, \
+                   "other segment-2 fields untouched"
+            os.remove(tmp)
+            print("  multi-segment Source survives write_psu graft; "
+                  "segment-2 edit lands in element 1 only")
+
+    # saved results: they live ONLY under Success/NoResult wrapper children;
+    # PHAST deletes them when inputs change without a re-run — pinned by the
+    # sample pair; write_psu(strip_results=) mimics that on both paths
+    sr = os.path.join(d, "Sample_SavedResults.PSU")
+    nrf = os.path.join(d, "Sample_NoSavedResults.PSU")
+    if os.path.exists(sr) and os.path.exists(nrf):
+        import tempfile
+        w = parse(sr)
+        wn = parse(nrf)
+        v = next(n for n in w.nodes.values() if n.cls == "Vessel")
+        vn = next(n for n in wn.nodes.values() if n.cls == "Vessel")
+        wraps = result_wrappers(w, v)
+        assert len(wraps) == 8 and all(x.cls == "Success" for x in wraps), wraps
+        assert result_wrappers(wn, vn) == [], \
+            "modified + saved without re-run -> PHAST deleted the results"
+        in_wraps = set()
+        for x in wraps:
+            in_wraps |= w.subtree(x.id)
+        assert all(n.id in in_wraps or n.cls in RESULT_WRAPPERS
+                   for n in w.nodes.values()
+                   if "Results" in n.cls or "History" in n.cls), \
+            "every result node sits inside a wrapper subtree"
+
+        def runstate(ww, m):
+            blk = read_block(ww.path, m)
+            return next((blk[i + 2] for i, l in enumerate(blk)
+                         if l == "-A IS RunState"), None)
+        assert runstate(w, v) == runstate(wn, vn), \
+            "RunState is NOT the staleness signal (wrapper presence is)"
+
+        prj = next(n for n in w.nodes.values() if n.cls == "Project")
+        plan = [(prj.name, w, prj.id,
+                 [(w, m.id) for m in study_models(w, prj.id)])]
+        mats = [(w, st.id) for st in w.by_class("streamType")]
+        wx = [(w, x.id) for x in w.by_class("Weather")
+              if w.nodes[x.parent].cls == "WeatherFolder"]
+        tmp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_res.PSU")
+        # kept path, unedited: results survive verbatim
+        warns = write_psu(tmp, "KeepRes", w, plan, mats, wx)
+        assert not warns, warns
+        w2 = parse(tmp)
+        v2 = find_model(w2, v.name, prj.name)
+        assert len(result_wrappers(w2, v2)) == 8
+        assert [f.value for f in model_discharge(w2, v2)] == \
+               [f.value for f in model_discharge(w, v)]
+        # kept path, stripped: wrappers gone, every input child intact
+        disc_r = _child(w, v.id, "Discharge")
+        warns = write_psu(tmp, "StripRes", w, plan, mats, wx,
+                          edits={(id(w), disc_r.id): {"Pressure": 7e5}},
+                          strip_results={(id(w), v.id)})
+        assert not warns, warns
+        w2 = parse(tmp)
+        v2 = find_model(w2, v.name, prj.name)
+        assert result_wrappers(w2, v2) == []
+        assert sorted(w2.nodes[c].cls for c in w2.child_ids(v2.id)) == \
+            sorted(w.nodes[c].cls for c in w.child_ids(v.id)
+                   if w.nodes[c].cls not in RESULT_WRAPPERS)
+        assert abs(float(_child(w2, v2.id, "Discharge").attrs["Pressure"])
+                   - 7e5) < 1e-6
+        # per-weather strip: drop only wrappers computed under a named weather
+        wnames = {wrapper_weather(w, x) for x in wraps}
+        assert None not in wnames and wnames, wnames
+        wn_one = next(iter(wnames))
+
+        # a weather rename carries through to the wrapper names (+ the pointer
+        # already follows the renamed node)
+        wxr = next(x for x in w.by_class("Weather")
+                   if w.nodes[x.parent].cls == "WeatherFolder"
+                   and x.name == wn_one)
+        write_psu(tmp, "WxName", w, plan, mats, wx,
+                  renames={(id(w), wxr.id): "Renamed Wx"})
+        w2 = parse(tmp)
+        wxr2 = next(x for x in w2.by_class("Weather")
+                    if w2.nodes[x.parent].cls == "WeatherFolder")
+        assert wxr2.name == "Renamed Wx"
+        v2 = find_model(w2, v.name, prj.name)
+        for x in result_wrappers(w2, v2):
+            assert wn_one not in x.name and "Renamed Wx Results" in x.name, x.name
+            assert wrapper_weather(w2, x) == "Renamed Wx"   # pointer follows too
+
+        write_psu(tmp, "StripWx", w, plan, mats, wx,
+                  strip_results={(id(w), v.id): {wn_one}})
+        w2 = parse(tmp)
+        v2 = find_model(w2, v.name, prj.name)
+        kept = result_wrappers(w2, v2)
+        assert all(wrapper_weather(w2, x) != wn_one for x in kept), \
+            "the named weather's wrappers must be gone"
+        assert len(kept) == sum(1 for x in wraps
+                                if wrapper_weather(w, x) != wn_one)
+        # an unrelated weather name strips nothing
+        write_psu(tmp, "StripNone", w, plan, mats, wx,
+                  strip_results={(id(w), v.id): {"NoSuchWeather"}})
+        assert len(result_wrappers(parse(tmp),
+                   find_model(parse(tmp), v.name, prj.name))) == 8
+        # NON_DISCHARGE: everything but the discharge wrappers goes (a
+        # Height/Direction/Bund edit leaves the discharge calc valid)
+        n_disch = sum(1 for x in wraps if is_discharge_wrapper(w, x))
+        assert 0 < n_disch < len(wraps), n_disch
+        write_psu(tmp, "StripNonDis", w, plan, mats, wx,
+                  strip_results={(id(w), v.id): {NON_DISCHARGE}})
+        w2 = parse(tmp)
+        v2 = find_model(w2, v.name, prj.name)
+        kept = result_wrappers(w2, v2)
+        assert len(kept) == n_disch and \
+            all(is_discharge_wrapper(w2, x) for x in kept), \
+            [x.name for x in kept]
+        assert [f.value for f in model_discharge(w2, v2)] == \
+               [f.value for f in model_discharge(w, v)], \
+            "discharge data must survive a NON_DISCHARGE strip"
+        # graft path (into the empty skeleton): stripped vs kept
+        if os.path.exists(es):
+            we = parse(es)
+            write_psu(tmp, "StripGraft", we, plan, mats, [],
+                      strip_results={(id(w), v.id)})
+            w2 = parse(tmp)
+            v2 = find_model(w2, v.name, prj.name)
+            assert v2 is not None and result_wrappers(w2, v2) == []
+            write_psu(tmp, "KeepGraft", we, plan, mats, wx)
+            w2 = parse(tmp)
+            v2 = find_model(w2, v.name, prj.name)
+            assert len(result_wrappers(w2, v2)) == 8, \
+                "unstripped graft carries the results"
+            # weather rename carries into wrapper names on the graft path too
+            write_psu(tmp, "GraftWxName", we, plan, mats, wx,
+                      renames={(id(w), wxr.id): "Renamed Wx"})
+            w2 = parse(tmp)
+            v2 = find_model(w2, v.name, prj.name)
+            for x in result_wrappers(w2, v2):
+                assert "Renamed Wx Results" in x.name \
+                    and wrapper_weather(w2, x) == "Renamed Wx", x.name
+        os.remove(tmp)
+        print("  saved results: 8 wrappers in Sample_SavedResults, 0 after "
+              "modify-without-rerun; strip_results mimics PHAST on both paths")
+
+        # regression: a grafted model's wrapper -> Weather pointer must resolve
+        # even when the weather was staged from a DIFFERENT workspace than the
+        # model (so it's grafted, not kept). Two parses of the same file give
+        # two workspaces sharing the weather name; template = w, model grafted
+        # into New Study, weather grafted from w2. Before extern indexed grafts
+        # this produced "unresolved pointer to Weather" warnings (copy-order
+        # dependent, since order flipped which file became the template).
+        w2 = parse(sr)
+        wf2 = next(n for n in w2.nodes.values() if n.cls == "WeatherFolder")
+        wx2 = [w2.nodes[c] for c in w2.child_ids(wf2.id)
+               if w2.nodes[c].cls == "Weather"]
+        mat = material_of(w, v)
+        warns = write_psu(tmp, "WxGraft", w,
+                          [("New Study", None, None, [(w, v.id)])],
+                          [(w, mat.id)] if mat else [],
+                          [(w2, x.id) for x in wx2])
+        assert not warns, warns[:3]
+        w3 = parse(tmp)
+        v3 = find_model(w3, v.name, "New Study")
+        assert v3 is not None and all(
+            wrapper_weather(w3, x) is not None for x in result_wrappers(w3, v3)), \
+            "a cross-ws-staged weather must resolve the grafted model's results"
+        os.remove(tmp)
+        print("  cross-ws staged weather resolves a grafted model's result "
+              "pointers (extern indexes grafts, not just kept nodes)")
 
     print("\nself-check OK")
 
