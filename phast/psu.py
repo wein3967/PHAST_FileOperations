@@ -31,6 +31,7 @@ import io
 import math
 import os
 import json
+import re
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -75,7 +76,10 @@ KEEP_ATTRS = {
 # usually 1-2 but uncapped; see source_segments).
 KEEP_ARRAYS = {"moleAmount", "Notes",
                "ReleaseRates", "Velocities", "LiquidFractions", "Durations",
-               "Temperatures", "PhaseCodes"}
+               "Temperatures", "PhaseCodes",
+               # a model's map position (model_location): Geometry.Xcoords /
+               # .Ycoords (East / North, single-element; pinned by Sample_Location)
+               "Xcoords", "Ycoords"}
 
 # Enum decodings for the input fields. Confirmed against the sample files noted;
 # unknown codes fall back to "code <n>".
@@ -257,7 +261,12 @@ def parse(path: str, progress=None) -> Workspace:
                         parent = tgt
                     else:
                         refs.append((attr, tgt))
-                elif attr in KEEP_ATTRS:
+                elif attr in KEEP_ATTRS or cur_cls.endswith("RefData"):
+                    # *RefData = a parameter category (global Parameters or a
+                    # study's Local Parameters): keep every scalar so the GUI
+                    # can show default-vs-modified per parameter (state 6/7;
+                    # pinned by the Sample_EmptyStudy* parameter samples).
+                    # Only ~20 such nodes even in the 532 MB file — free.
                     kept[attr] = val
                     kflags[attr] = flags
             elif typ in ARRAY:
@@ -575,7 +584,11 @@ def outline(ws: "Workspace") -> list[View]:
                  count=len(mixes)),
         ]))
 
-    wf = first("WeatherFolder")
+    # the GLOBAL weather folder is the root-parented one — a study can carry
+    # its own WeatherFolder (local weathers, like Local Parameters), which
+    # must not be picked up here
+    wf = next((n for n in ws.nodes.values()
+               if n.cls == "WeatherFolder" and n.parent == ws.root), None)
     if wf is not None:
         nweather = sum(1 for c in ws.child_ids(wf.id) if ws.nodes[c].cls == "Weather")
         out.append(View(wf.name or "Global Weathers", "weather", [wf.id], real_id=wf.id,
@@ -583,16 +596,21 @@ def outline(ws: "Workspace") -> list[View]:
 
     ps = next((ws.nodes[c] for c in root_kids if ws.nodes[c].cls == "ParameterSet"), None)
     if ps is not None:
-        out.append(View(ps.name or "Parameters", "params", [ps.id], real_id=ps.id))
+        # labelled "Global Parameters" (file says just "Parameters") to
+        # distinguish it from the studies' Local Parameters (user call)
+        out.append(View("Global Parameters", "params", [ps.id], real_id=ps.id))
 
     return out
 
 
 def study_models(ws: "Workspace", project_id: int) -> list["Node"]:
     """A Study's models (Vessels/Sources) sorted A-Z. Omits the per-study
-    Local Parameters (ParameterSet), which the GUI doesn't show."""
+    Local Parameters (ParameterSet) and local Weather nodes (direct Project
+    children, pinned by Sample_LocalWeathers) — the GUI shows those as
+    their own rows, not as models."""
     kids = [ws.nodes[c] for c in ws.child_ids(project_id)
-            if ws.nodes[c].cls != "ParameterSet"]
+            if ws.nodes[c].cls not in ("ParameterSet", "WeatherFolder",
+                                       "Weather")]
     return sorted(kids, key=lambda n: n.name.lower())
 
 
@@ -921,6 +939,12 @@ def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
     sv = enum(st_holder, st_attr, RELEASE_STATES)
     if sv is not None and st_holder.aflags.get(st_attr) == "1":
         sv = "Unknown"
+    # "Saturated Liquid" material state (Discharge.VesselCode == 2, pinned by
+    # Sample_PressureAndTemperatureOptions) IS a saturated liquid by definition,
+    # so the phase is Liquid regardless of the stored PhaseCode — which PHAST may
+    # leave at 0/Vapor (5 of the big file's 10 VesselCode-2 vessels do).
+    if is_vessel and disc and disc.attrs.get("VesselCode") == "2":
+        sv = "Liquid"
     rows.append(Field("State", sv or "-"))
     rows.append(Field("Mass", q(disc if is_vessel else disp, "Inventory", "mass"),
                       inv_state("Inventory") if is_vessel else ""))
@@ -935,6 +959,104 @@ def model_inputs(ws: "Workspace", node: "Node", units=None) -> list[Field]:
         rows.append(Field("Height", q(dp, "Elevation", "height")))
     rows.append(Field("Direction", enum(bld, "Direction", RELEASE_DIRECTIONS) or "-"))
     return rows   # the user note is its own row after Bund (note()), not here
+
+
+# Parameter-category attrs that are bookkeeping, not parameters ("Expanded"
+# = the PHAST GUI's remembered tree-expansion state; it sits at state 7 on
+# the global DispersionRefData in every file, incl. untouched ones)
+PARAM_INTERNAL = {"RunState", "ChildIndex", "Expanded"}
+
+
+def _split_camel(name: str) -> str:
+    """'MaxReleaseDuration' -> 'Max Release Duration'; runs of capitals stay
+    together ('LFLFracToFinish' -> 'LFL Frac To Finish')."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
+
+
+def param_categories(ws: "Workspace", ps_node: "Node") -> list["Node"]:
+    """The *RefData parameter-category nodes under a ParameterSet, file order
+    (the global root set has all 14; a study's Local Parameters holds only the
+    categories locally overridden — empty by default). Pinned by
+    Sample_EmptyStudy / ...GlobalParamChange / ...AddLocalParam."""
+    return [ws.nodes[c] for c in ws.child_ids(ps_node.id)
+            if ws.nodes[c].cls.endswith("RefData")]
+
+
+def param_rows(ws: "Workspace", refdata: "Node") -> list[Field]:
+    """Display Fields for one parameter category. State 7 = user-modified
+    (value shown, bold); state 6 = left at PHAST default — the STORED value is
+    a placeholder (0), NOT the real default (PHAST substitutes its own at
+    load), so it renders as the word "default" (green), never as the bogus 0.
+    Values are raw SI numbers (no per-parameter unit table exists here)."""
+    out = []
+    for attr, val in refdata.attrs.items():
+        if attr in PARAM_INTERNAL or refdata.aflags.get(attr) == "1":
+            continue
+        if refdata.aflags.get(attr) == "7":
+            try:
+                shown = f"{float(val):.6g}"
+            except ValueError:
+                shown = val
+            out.append(Field(_split_camel(attr), shown, "input"))
+        else:
+            out.append(Field(_split_camel(attr), "default", "default"))
+    return out
+
+
+def local_params(ws: "Workspace", project_id: int) -> "Node | None":
+    """A study's 'Local Parameters' ParameterSet child (None if absent).
+    Its categories (param_categories) are empty unless the study carries
+    local overrides."""
+    return next((ws.nodes[c] for c in ws.child_ids(project_id)
+                 if ws.nodes[c].cls == "ParameterSet"), None)
+
+
+def modified_params(ws: "Workspace", ps_node: "Node") -> int:
+    """How many parameters under a ParameterSet are user-modified (state 7)."""
+    return sum(1 for cat in param_categories(ws, ps_node)
+               for f in param_rows(ws, cat) if f.state == "input")
+
+
+def modified_param_attrs(ws: "Workspace", refdata: "Node") -> list[tuple]:
+    """[(attr, display label, display value)] for a category's user-modified
+    (state-7) parameters, in file order — the copyable/transferable content
+    (defaults are placeholders, never transferred individually)."""
+    out = []
+    for f in param_rows(ws, refdata):
+        if f.state != "input":
+            continue
+        attr = next(a for a in refdata.attrs if _split_camel(a) == f.label)
+        out.append((attr, f.label, f.value))
+    return out
+
+
+def local_weathers(ws: "Workspace", project_id: int) -> list["Node"]:
+    """A study's own local Weather nodes — DIRECT children of the Project,
+    no folder wrapper (pinned by Sample_LocalWeathers.PSU: two studies,
+    'New Weather'/'New Weather 2' each Project-parented). They render/edit
+    like Global Weathers and travel inside the Project subtree on both
+    writer paths."""
+    return [ws.nodes[c] for c in ws.child_ids(project_id)
+            if ws.nodes[c].cls == "Weather"]
+
+
+def model_location(ws: "Workspace", node: "Node") -> tuple[bool, float, float]:
+    """(has_location, East, North) for a Vessel/Source, coords in SI metres.
+
+    The map position lives on the model's Geometry child as single-element
+    Xcoords/Ycoords arrays (East/North). has_location = either coordinate is
+    non-zero. Pinned by Sample_Location.PSU: 'VesselLocation' = 45.72 / 76.2 m
+    (150 / 250 ft), 'VesselNoLocation' = 0 / 0. Clearing a location writes 0
+    into both (arrays stay, state kept) — the VesselNoLocation shape."""
+    if node.cls not in ("Vessel", "Source"):
+        return False, 0.0, 0.0
+    geom = _child(ws, node.id, "Geometry")
+    if geom is None:
+        return False, 0.0, 0.0
+    east = _f(geom.arrays["Xcoords"][0]) if geom.arrays.get("Xcoords") else 0.0
+    north = _f(geom.arrays["Ycoords"][0]) if geom.arrays.get("Ycoords") else 0.0
+    east, north = east or 0.0, north or 0.0
+    return (east != 0.0 or north != 0.0), east, north
 
 
 def model_bund(ws: "Workspace", node: "Node", units=None) -> tuple[bool, list[Field]]:
@@ -1357,6 +1479,10 @@ STALE = object()           # edit value: mark the attr null/stale instead of
                            # use); a DS value becomes NULL_SENTINEL, an IS
                            # (enum) keeps its value (the null sample's own
                            # placeholder shape: PhaseCodes state 1)
+DEFAULT = object()         # edit value: revert the attr to left-at-default —
+                           # state -> 6, value the 0 placeholder (the shape
+                           # every untouched local-parameter attr has, pinned
+                           # by Sample_EmptyStudyAddLocalParam)
 
 
 def _apply_edits(lines, ed: dict) -> list:
@@ -1385,6 +1511,8 @@ def _apply_edits(lines, ed: dict) -> list:
             if v is STALE and typ != "PS":
                 seg = [seg[0], "1",
                        _fmt_val(typ, NULL_SENTINEL) if typ == "DS" else seg[2]]
+            elif v is DEFAULT and typ != "PS":
+                seg = [seg[0], "6", _fmt_val(typ, 0)]
             elif v is not None and typ != "PS":
                 seg = [seg[0], "7", _fmt_val(typ, v)]
             k += 3
@@ -1407,7 +1535,7 @@ def _apply_edits(lines, ed: dict) -> list:
             k += 3 + cnt
         out += seg
     for attr, v in ed.items():                        # insert missing scalars
-        if attr not in seen and v is not STALE \
+        if attr not in seen and v is not STALE and v is not DEFAULT \
                 and not isinstance(v, (list, dict)):
             typ = "IS" if isinstance(v, int) else \
                   "DS" if isinstance(v, float) else "SS"
@@ -1419,7 +1547,8 @@ def _apply_edits(lines, ed: dict) -> list:
 def write_psu(out_path: str, name: str, template: "Workspace",
               studies, materials, weathers, params=None,
               edits=None, new_notes=None, renames=None,
-              strip_results=None, unfreeze=None, progress=None) -> list[str]:
+              strip_results=None, unfreeze=None, progress=None,
+              local_params=None, local_weathers=None) -> list[str]:
     """Write a new workspace assembled from staged content.
 
     `template` supplies the scaffolding (global parameter sets, system/package,
@@ -1481,11 +1610,27 @@ def write_psu(out_path: str, name: str, template: "Workspace",
     progress:  callback(done, total) fired every couple hundred blocks —
                units are blocks collected from graft sources + blocks written
                (the GUI's save bar).
+    local_params: {study label: [(src_ws, category_node_id, keep_attrs)]} —
+               parameter categories staged as that study's LOCAL parameters.
+               Each category node (a *RefData) is grafted under the output
+               study's Local Parameters ParameterSet (replacing a same-class
+               category already there), on the kept AND graft study paths.
+               keep_attrs = None transfers the category's modified values
+               as-is; a set keeps only those attrs modified and reverts the
+               category's other modified attrs to left-at-default (state 6 +
+               the 0 placeholder — the untouched-attr shape pinned by
+               Sample_EmptyStudyAddLocalParam).
+    local_weathers: {study label: [(src_ws, weather_node_id)]} — weathers
+               staged as that study's LOCAL weathers. A local weather is a
+               DIRECT child of the Project (no folder — pinned by
+               Sample_LocalWeathers), so each is grafted with the study's
+               Project as parent, replacing a same-named local weather the
+               study already carried; kept and graft study paths alike.
 
     Returns a list of warnings. Only PHAST itself can prove the output valid.
     """
     warn: list[str] = []
-    edits = edits or {}
+    edits = dict(edits or {})                 # copied: local_params adds to it
     new_notes = new_notes or []
     renames = dict(renames or {})             # copied: we augment it below
     unfreeze = set(unfreeze or ())            # chemical names forced Unfrozen
@@ -1546,7 +1691,8 @@ def write_psu(out_path: str, name: str, template: "Workspace",
     pkg = tfirst("package", sysn.id) if sysn else None
     reg = next((tn[c] for c in template.child_ids(pkg.id)
                 if tn[c].cls == "ComponentFolder"), None) if pkg else None
-    wf = tfirst("WeatherFolder")
+    wf = tfirst("WeatherFolder", template.root)   # the GLOBAL folder only —
+    # a study's local WeatherFolder travels inside its Project subtree
 
     # -- 1. strip the template of its own content -------------------------
     exclude: set[int] = set()
@@ -1596,9 +1742,17 @@ def write_psu(out_path: str, name: str, template: "Workspace",
         return m[root_id]
 
     donor = tfirst("Project")
+    lp_specs = local_params or {}   # (both kwargs shadow their module-level
+    lw_specs = local_weathers or {}  # helper namesakes in here)
+
+    def _lp_of(ws_, pid_):
+        return next((ws_.nodes[c] for c in ws_.child_ids(pid_)
+                     if ws_.nodes[c].cls == "ParameterSet"), None)
     anchors: list[int | None] = []
     claimed: set[int] = set()
     for label, sws, pid, models in studies:
+        entries = lp_specs.get(label, ())
+        wentries = lw_specs.get(label, ())
         if sws is template and pid in tn and pid not in claimed \
                 and tn[pid].name == label:
             claimed.add(pid)      # the project stays in place, minus its models
@@ -1608,6 +1762,26 @@ def write_psu(out_path: str, name: str, template: "Workspace",
                     ids -= template.subtree(c)
             keep_back |= ids
             anchors.append(pid)
+            # staged local parameters: graft each category under the kept
+            # study's Local Parameters set, replacing a same-class one
+            lp = _lp_of(template, pid)
+            for e_ws, e_cid, _keep in entries:
+                if lp is None:
+                    warn.append(f"study {label!r}: no Local Parameters node "
+                                "— local parameter skipped")
+                    break
+                for c in template.child_ids(lp.id):
+                    if tn[c].cls == e_ws.nodes[e_cid].cls:
+                        keep_back -= template.subtree(c)
+                add_graft(e_ws, e_cid, lp.id)
+            # staged local weathers: direct Project children (the pinned
+            # shape) — graft under the kept study, replacing a same name
+            for e_ws, e_wid in wentries:
+                nm = e_ws.nodes[e_wid].name.lower()
+                for c in template.child_ids(pid):
+                    if tn[c].cls == "Weather" and tn[c].name.lower() == nm:
+                        keep_back -= template.subtree(c)
+                add_graft(e_ws, e_wid, pid)
             continue
         dws, dpid = (sws, pid) if sws is not None and pid is not None else (None, None)
         if dws is None:           # generated study: clone a donor's scaffolding
@@ -1624,8 +1798,57 @@ def write_psu(out_path: str, name: str, template: "Workspace",
             warn.append(f"study {label!r}: no donor Project in any source — skipped")
             anchors.append(None)
             continue
-        anchors.append(add_graft(dws, dpid, template.root,
-                                 skip_cls=("Vessel", "Source"), rename=label))
+        # staged local parameters/weathers replace their same-class /
+        # same-named counterparts the donor study already carries: drop
+        # those from the study graft, then graft the staged ones under the
+        # (remapped) Local Parameters set / Project
+        dlp = _lp_of(dws, dpid)
+        skip = set()
+        if entries and dlp is not None:
+            ecls = {e_ws.nodes[e_cid].cls for e_ws, e_cid, _ in entries}
+            for c in dws.child_ids(dlp.id):
+                if dws.nodes[c].cls in ecls:
+                    skip |= dws.subtree(c)
+        if wentries:
+            wnames = {e_ws.nodes[e_wid].name.lower() for e_ws, e_wid in wentries}
+            for c in dws.child_ids(dpid):
+                if dws.nodes[c].cls == "Weather" \
+                        and dws.nodes[c].name.lower() in wnames:
+                    skip |= dws.subtree(c)
+        anchor = add_graft(dws, dpid, template.root,
+                           skip_cls=("Vessel", "Source"), rename=label,
+                           skip_ids=frozenset(skip))
+        anchors.append(anchor)
+        if entries:
+            g = grafts[-1]
+            if dlp is None or dlp.id not in g["map"]:
+                warn.append(f"study {label!r}: no Local Parameters node — "
+                            "local parameters skipped")
+            else:
+                for e_ws, e_cid, _keep in entries:
+                    add_graft(e_ws, e_cid, g["map"][dlp.id])
+        for e_ws, e_wid in wentries:
+            add_graft(e_ws, e_wid, anchor)
+    # a keep_attrs subset reverts the source category's OTHER modified attrs
+    # to left-at-default (state 6 + 0). Subsets of the same source category
+    # are unioned first (ponytail: edits are keyed by SOURCE node, shared by
+    # every graft of it — per-study different subsets would need per-graft
+    # edit maps).
+    keeps: dict[tuple, list] = {}
+    for entries in lp_specs.values():
+        for e_ws, e_cid, e_keep in entries:
+            k = (id(e_ws), e_cid)
+            cur = keeps.get(k)
+            if cur is None:
+                keeps[k] = [e_ws, set(e_keep) if e_keep is not None else None]
+            elif cur[1] is not None:
+                cur[1] = None if e_keep is None else cur[1] | set(e_keep)
+    for (kid, cid), (e_ws, keep) in keeps.items():
+        if keep is None:
+            continue
+        for attr, _, _ in modified_param_attrs(e_ws, e_ws.nodes[cid]):
+            if attr not in keep:
+                edits.setdefault((kid, cid), {}).setdefault(attr, DEFAULT)
     for (label, sws, pid, models), anchor in zip(studies, anchors):
         if anchor is None:
             continue
@@ -1678,16 +1901,36 @@ def write_psu(out_path: str, name: str, template: "Workspace",
                         "ComponentFolder — its data was not carried")
 
     for wws, wid in weathers:
-        if wws is template:
-            keep_back |= template.subtree(wid)
+        if wws is template and wf is not None \
+                and wws.nodes[wid].parent == wf.id:
+            keep_back |= template.subtree(wid)   # already a global weather
         elif wf is not None:
+            # foreign weathers AND a template-sourced LOCAL weather staged
+            # globally (its verbatim block would keep its excluded source
+            # Project as parent — dangling): graft re-anchors to the folder
             add_graft(wws, wid, wf.id)
         else:
             warn.append(f"weather {wws.nodes[wid].name!r}: template has no "
                         "WeatherFolder — skipped")
     if params is not None and params[0] is not template:
-        warn.append("Parameters staged from another file are not transferred "
-                    "(v1) — the template's parameters are kept")
+        # transfer foreign global Parameters: drop the template's root
+        # ParameterSet and graft the staged one in its place. Grafted models'
+        # result-wrapper ParameterSet pointers resolve to it via the extern
+        # (class,name) index; a KEPT model's verbatim pointer to the dropped
+        # set would dangle — but results computed under the replaced set are
+        # stale anyway, so the GUI strips all staged models' results on a
+        # foreign-params save. Warn if any survive here regardless.
+        pws, ppid = params
+        gset = next((n for n in tn.values() if n.cls == "ParameterSet"
+                     and n.parent == template.root), None)
+        if gset is not None:
+            exclude |= template.subtree(gset.id)
+        add_graft(pws, ppid, template.root)
+        if any(set(w_.id for w_ in result_wrappers(mws, mws.nodes[mid]))
+               - set(dropped_wrappers(mws, mid))
+               for _, _, _, models in studies for mws, mid in models):
+            warn.append("saved results were computed under the replaced "
+                        "Parameters — remove them or re-run in PHAST")
 
     keep = (set(tn) - exclude) | keep_back
     total = len(keep) + sum(len(g["ids"]) for g in grafts) + len(new_notes)
@@ -1893,7 +2136,7 @@ def _self_check():
     labels = [v.label for v in ol]
     print(f"\noutline: {labels}")
     assert labels[:2] == ["Studies", "Materials"], labels
-    assert "Global Weathers" in labels and "Parameters" in labels, labels
+    assert "Global Weathers" in labels and "Global Parameters" in labels, labels
     studies = ol[0]
     assert len(studies.children) == len(ws.by_class("Project")), "studies count"
     materials = ol[1]
@@ -2226,6 +2469,194 @@ def _self_check():
         print("  bund added to a bund-less model (Dike=1, DikeArea inserted, "
               "height set) — round-trips")
 
+    # map location: Geometry Xcoords/Ycoords decode + clearing (-> 0/0)
+    lo = os.path.join(d, "Sample_Location.PSU")
+    if os.path.exists(lo):
+        import tempfile
+        wl = parse(lo)
+        vsl = {v.name: v for v in wl.by_class("Vessel")}
+        has, e, n = model_location(wl, vsl["VesselLocation"])
+        assert has and abs(e - 150 * 0.3048) < 1e-6 \
+            and abs(n - 250 * 0.3048) < 1e-6, (has, e, n)
+        assert not model_location(wl, vsl["VesselNoLocation"])[0], "0/0 = no location"
+        vl = vsl["VesselLocation"]
+        prjl = next(x for x in wl.nodes.values() if x.cls == "Project"
+                    and study_of(wl, vl) == x.name)
+        geom = _child(wl, vl.id, "Geometry")
+        stl = material_of(wl, vl)
+        tmpl = os.path.join(tempfile.gettempdir(), "psu_selfcheck_loc.PSU")
+        warns = write_psu(
+            tmpl, "LocClear", wl, [(prjl.name, wl, prjl.id, [(wl, vl.id)])],
+            [(wl, stl.id)] if stl is not None else [], [],
+            edits={(id(wl), geom.id): {"Xcoords": {0: 0.0}, "Ycoords": {0: 0.0}}})
+        assert not warns, warns
+        wl2 = parse(tmpl)
+        vl2 = next(v for v in wl2.by_class("Vessel") if v.name == vl.name)
+        assert not model_location(wl2, vl2)[0], "location not cleared"
+        g2 = _child(wl2, vl2.id, "Geometry")
+        assert g2.arrays["Xcoords"] == ["0.000000000000000e+000"] \
+            and g2.arrays["Ycoords"] == ["0.000000000000000e+000"], g2.arrays
+        os.remove(tmpl)
+        print("  location decode + clear match Sample_Location.PSU "
+              "(150/250 ft -> 0/0, VesselNoLocation shape)")
+
+    # parameters: default-vs-modified decode (global + local) and the
+    # foreign-global-Parameters transfer / local-params-travel round-trips
+    es_p = os.path.join(d, "Sample_EmptyStudy.PSU")
+    pg = os.path.join(d, "Sample_EmptyStudyGlobalParamChange.PSU")
+    pl = os.path.join(d, "Sample_EmptyStudyAddLocalParam.PSU")
+    if all(os.path.exists(f) for f in (es_p, pg, pl)):
+        import tempfile
+        w0, wg, wloc = parse(es_p), parse(pg), parse(pl)
+        gset = lambda w: next(n for n in w.nodes.values()
+                              if n.cls == "ParameterSet" and n.parent == w.root)
+        # global: 14 categories; the 600-s change is the only modified param
+        cats = param_categories(wg, gset(wg))
+        assert len(cats) == 14, len(cats)
+        gen = next(c for c in cats if c.name == "General Parameters")
+        rows = {f.label: f for f in param_rows(wg, gen)}
+        assert rows["Max Release Duration"] == \
+            ("Max Release Duration", "600", "input"), rows["Max Release Duration"]
+        assert modified_params(wg, gset(wg)) == 1
+        assert modified_param_attrs(wg, gen) == \
+            [("MaxReleaseDuration", "Max Release Duration", "600")]
+        # base: same parameter left at default — the stored 0 is a placeholder,
+        # NEVER shown as a value
+        gen0 = next(c for c in param_categories(w0, gset(w0))
+                    if c.name == "General Parameters")
+        r0 = {f.label: f for f in param_rows(w0, gen0)}
+        assert r0["Max Release Duration"] == \
+            ("Max Release Duration", "default", "default")
+        assert modified_params(w0, gset(w0)) == 0
+        # local: empty by default; the added category carries the one change
+        prj0 = next(n for n in w0.nodes.values() if n.cls == "Project")
+        assert param_categories(w0, local_params(w0, prj0.id)) == []
+        prjl = next(n for n in wloc.nodes.values() if n.cls == "Project")
+        lp = local_params(wloc, prjl.id)
+        lcats = param_categories(wloc, lp)
+        assert [c.name for c in lcats] == ["Flammable Parameters"], lcats
+        lr = {f.label: f for f in param_rows(wloc, lcats[0])}
+        assert lr["LFL Frac To Finish"] == \
+            ("LFL Frac To Finish", "0.4", "input"), lr["LFL Frac To Finish"]
+        assert modified_params(wloc, lp) == 1
+        # transfer: foreign global Parameters replace the template's set
+        tmpp = os.path.join(tempfile.gettempdir(), "psu_selfcheck_params.PSU")
+        warns = write_psu(tmpp, "ParamXfer", w0,
+                          [(prj0.name, w0, prj0.id, [])], [], [],
+                          params=(wg, gset(wg).id))
+        assert not warns, warns
+        w2 = parse(tmpp)
+        roots2 = [n for n in w2.nodes.values()
+                  if n.cls == "ParameterSet" and n.parent == w2.root]
+        assert len(roots2) == 1, "exactly one global set after transfer"
+        g2 = next(c for c in param_categories(w2, roots2[0])
+                  if c.name == "General Parameters")
+        assert {f.label: f for f in param_rows(w2, g2)}["Max Release Duration"] \
+            == ("Max Release Duration", "600", "input")
+        # a grafted study carries its Local Parameters (LFL override intact)
+        warns = write_psu(tmpp, "LocalXfer", w0,
+                          [(prjl.name, wloc, prjl.id, [])], [], [])
+        assert not warns, warns
+        w3 = parse(tmpp)
+        prj3 = next(n for n in w3.nodes.values() if n.cls == "Project")
+        l3 = param_categories(w3, local_params(w3, prj3.id))
+        assert [c.name for c in l3] == ["Flammable Parameters"]
+        assert {f.label: f for f in param_rows(w3, l3[0])}["LFL Frac To Finish"] \
+            == ("LFL Frac To Finish", "0.4", "input")
+        # per-study LOCAL parameter targeting (write_psu local_params=):
+        # kept path — a category grafted under the template study's set
+        warns = write_psu(tmpp, "LocalTarget", w0,
+                          [(prj0.name, w0, prj0.id, [])], [], [],
+                          local_params={prj0.name: [(wg, gen.id, None)]})
+        assert not warns, warns
+        w4 = parse(tmpp)
+        prj4 = next(n for n in w4.nodes.values() if n.cls == "Project")
+        l4 = param_categories(w4, local_params(w4, prj4.id))
+        assert [c.name for c in l4] == ["General Parameters"], l4
+        assert {f.label: f for f in param_rows(w4, l4[0])}["Max Release Duration"] \
+            == ("Max Release Duration", "600", "input")
+        # graft path — a foreign study gains the category alongside its own
+        # local one; an empty keep-subset reverts the modified attr to default
+        warns = write_psu(tmpp, "LocalTarget2", w0,
+                          [(prjl.name, wloc, prjl.id, [])], [], [],
+                          local_params={prjl.name: [(wg, gen.id, set())]})
+        assert not warns, warns
+        w5 = parse(tmpp)
+        prj5 = next(n for n in w5.nodes.values() if n.cls == "Project")
+        l5 = param_categories(w5, local_params(w5, prj5.id))
+        assert sorted(c.name for c in l5) == \
+            ["Flammable Parameters", "General Parameters"], l5
+        g5 = next(c for c in l5 if c.name == "General Parameters")
+        assert {f.label: f for f in param_rows(w5, g5)}["Max Release Duration"] \
+            == ("Max Release Duration", "default", "default")
+        # replacing a same-class local category the study already carries
+        warns = write_psu(tmpp, "LocalTarget3", w0,
+                          [(prjl.name, wloc, prjl.id, [])], [], [],
+                          local_params={prjl.name: [(wloc, lcats[0].id, None)]})
+        assert not warns, warns
+        w6 = parse(tmpp)
+        prj6 = next(n for n in w6.nodes.values() if n.cls == "Project")
+        l6 = param_categories(w6, local_params(w6, prj6.id))
+        assert [c.name for c in l6] == ["Flammable Parameters"], l6
+        assert {f.label: f for f in param_rows(w6, l6[0])}["LFL Frac To Finish"] \
+            == ("LFL Frac To Finish", "0.4", "input")
+        os.remove(tmpp)
+        print("  parameters: global 600-s change + local LFL 0.4 decode "
+              "(default = placeholder, never shown); foreign global set "
+              "transfers; local params travel with their study; per-study "
+              "local targeting (kept/graft/subset/replace) round-trips")
+
+    # local weathers: DIRECT Project children, no folder (pinned by the
+    # user-supplied Sample_LocalWeathers.PSU); travel + targeting round-trip
+    lwf = os.path.join(d, "Sample_LocalWeathers.PSU")
+    if os.path.exists(lwf) and os.path.exists(es_p):
+        import tempfile
+        wlw = parse(lwf)
+        prjs = {n.name: n for n in wlw.nodes.values() if n.cls == "Project"}
+        assert {p: [x.name for x in local_weathers(wlw, prjs[p].id)]
+                for p in prjs} == {"Study": ["New Weather"],
+                                   "Study(1)": ["New Weather 2"]}
+        assert [m.name for m in study_models(wlw, prjs["Study"].id)] == \
+            ["000-000"], "local weathers/params must not list as models"
+        gw = next(v for v in outline(wlw) if v.kind == "weather")
+        assert gw.count == 1, "a local weather must not count as global"
+        assert {f.label for f in weather_fields(
+            wlw, local_weathers(wlw, prjs["Study"].id)[0])} >= {"Wind Speed"}
+        # a grafted study carries its local weather
+        w0l = parse(es_p)
+        prj0l = next(n for n in w0l.nodes.values() if n.cls == "Project")
+        tmpw = os.path.join(tempfile.gettempdir(), "psu_selfcheck_lw.PSU")
+        warns = write_psu(tmpw, "LwXfer", w0l,
+                          [("Study", wlw, prjs["Study"].id, [])], [], [])
+        assert not warns, warns
+        w7 = parse(tmpw)
+        prj7 = next(n for n in w7.nodes.values() if n.cls == "Project")
+        assert [x.name for x in local_weathers(w7, prj7.id)] == ["New Weather"]
+        # local_weathers= targeting: graft a weather under the kept study
+        warns = write_psu(tmpw, "LwTarget", w0l,
+                          [(prj0l.name, w0l, prj0l.id, [])], [], [],
+                          local_weathers={prj0l.name: [
+                              (wlw, local_weathers(wlw,
+                                                   prjs["Study(1)"].id)[0].id)]})
+        assert not warns, warns
+        w8 = parse(tmpw)
+        prj8 = next(n for n in w8.nodes.values() if n.cls == "Project")
+        assert [x.name for x in local_weathers(w8, prj8.id)] == ["New Weather 2"]
+        # same-name replacement on the graft path (self-replace: no duplicate)
+        warns = write_psu(tmpw, "LwReplace", w0l,
+                          [("Study", wlw, prjs["Study"].id, [])], [], [],
+                          local_weathers={"Study": [
+                              (wlw, local_weathers(wlw,
+                                                   prjs["Study"].id)[0].id)]})
+        assert not warns, warns
+        w9 = parse(tmpw)
+        prj9 = next(n for n in w9.nodes.values() if n.cls == "Project")
+        assert [x.name for x in local_weathers(w9, prj9.id)] == ["New Weather"]
+        os.remove(tmpw)
+        print("  local weathers: direct Project children decode "
+              "(Sample_LocalWeathers); study transfer carries them; "
+              "local_weathers= targeting grafts + same-name replace")
+
     # edit conversions: every numeric quantity round-trips through both unit
     # systems (affine inversion); enums map name <-> code; file number style
     for u in UNIT_SYSTEMS.values():
@@ -2472,7 +2903,18 @@ def _self_check():
         assert st["Temperature"].endswith("(saturated)") and "saturated" not in st["Pressure"], st
         amb = next(f for n, f in fields.items() if "Atmosphere" in n)
         assert amb["Pressure"] == "Ambient", amb
+        # Saturated Liquid (VesselCode 2) always reports State = Liquid
+        assert sp["State"] == "Liquid" and st["State"] == "Liquid", (sp, st)
         print("  saturated-liquid / ambient-pressure annotations match sample")
+
+    # Saturated Liquid (VesselCode 2) reports State Liquid even where PHAST left
+    # the stored PhaseCode at 0/Vapor (exercised by the big file's VC-2 vessels)
+    for m in ws.nodes.values():
+        if m.cls == "Vessel":
+            disc = _child(ws, m.id, "Discharge")
+            if disc and disc.attrs.get("VesselCode") == "2":
+                sv = {f.label: f.value for f in model_inputs(ws, m)}["State"]
+                assert sv == "Liquid", (m.name, sv)
 
     # notes: a Vessel/Source note is its own row (after Bund in the GUI, via
     # note()), and the mixture note is the last Material row

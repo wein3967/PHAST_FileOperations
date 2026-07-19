@@ -19,8 +19,17 @@ carrying their hidden references along.
 > in PHAST). **CSV export** of the staged New File is built (real `.xlsx`
 > deferred). **Edit-staling** strips only the results an edit invalidates and
 > marks derived values null (Unknown / "-"), previewed live in the staged
-> tree — see **"Edit staling rules"** below; **Mass/Volume editing is the one
-> piece still awaiting a PHAST open-test**. Writer fixes (2026-07-11–12): staged
+> tree — see **"Edit staling rules"** below; **every staling path incl.
+> Mass/Volume is PHAST-validated** (2026-07-18), as is **Clear Location**.
+> **2026-07-18 additions, all PHAST-validated same day**: Saturated-Liquid
+> State display, **Global/Local Parameters** (default-vs-modified
+> visibility, transfer at whole-set / category / single-parameter
+> granularity, per-study local targeting, parameter-change result
+> stripping) and **local weathers** (per-study Weather nodes with full
+> Local-Parameters-style staging/targeting) — see the "Parameters" and
+> "Local weathers" sections. Item counts read **[n]**; a study lists
+> Local Weathers, Local Parameters, then models A-Z.
+> Writer fixes (2026-07-11–12): staged
 > weather pointers resolve regardless of copy order, and two donor-less
 > studies keep distinct node ids. See [`HANDOFF.md`](HANDOFF.md) for
 > remaining backlog (import-and-rename, deep Model/Weather equality).
@@ -106,9 +115,12 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       X.PSU — n warning(s)") until the next change.
 - [x] Read-only GUI (`gui.py`): multi-file columns (multi-select Open dialog;
       ◀ ▶ reorder, ✕ close per column); curated outline (Studies /
-      Materials → Pures + Mixtures / Global Weathers / Parameters) with **item
-      counts** on Studies (+each study's model count), Pures, Mixtures (+each
-      mixture's component count), Global Weathers, and the model's Material
+      Materials → Pures + Mixtures / Global Weathers / Global Parameters)
+      with **item counts in [n] square brackets** (never parentheses — those
+      read as PHAST naming; user call 2026-07-18) on Studies (+each study's
+      model count), Pures, Mixtures (+each
+      mixture's component count), Global Weathers, a study's Local Weathers
+      node, and the model's Material
       node; pures badged frozen (red) / unfrozen (green); models show
       **Input** + **Discharge** field views; sources labelled from-vessel vs
       manual; hovering any cell **or column heading**
@@ -189,8 +201,9 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       components). **Functionally verified in PHAST too**: transferred models
       from both sources *ran*, and rerun results matched the originating
       files; a forced material name conflict resolved through the duel dialog
-      persisted correctly in the saved PSU. v1 limit: foreign-file Parameters
-      are not transferred (warned). Saved results travel with their model as
+      persisted correctly in the saved PSU. Foreign-file global Parameters
+      transfer since 2026-07-18 (see "Parameters" below; PHAST-validated).
+      Saved results travel with their model as
       part of the staged subtree — unless stripped as stale (see
       "Stale-result handling" below and "Saved results" in the format docs).
 - [x] **Edit staged objects** (2026-07-10): right-click a field row on a staged
@@ -313,9 +326,9 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       mixture compositions included; written UTF-8-BOM so Excel opens the
       °C/m² symbols directly. A real `.xlsx` remains deferred.
 - [x] **Edit staling — dependent values + result stripping** (2026-07-11;
-      scope refined per user decisions the same day; P/T/Leak Size/Height/
-      Bund paths **PHAST-validated**, Mass/Volume added after and PHAST-check
-      pending). An edit invalidates only what it actually touches: results
+      scope refined per user decisions the same day; **all paths
+      PHAST-validated** — P/T/Leak Size/Height/Bund 2026-07-11, Mass/Volume
+      2026-07-18). An edit invalidates only what it actually touches: results
       are stripped and derived values marked null in PHAST's own idiom, with
       a live preview in the staged tree. The complete ruleset — which edit
       strips which results, which dependents go stale, and how "Unknown"
@@ -325,6 +338,20 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
 - [ ] **Real `.xlsx` export** (deferred; CSV shipped 2026-07-11): stdlib-only
       constraint applies — hand-rolled zip+xml (doable) or relaxing the
       no-dependency rule (decision pending; CSV covers the Excel need for now)
+- [x] **Clear Vessel/Source Location + Saturated-Liquid State** (2026-07-18,
+      **PHAST-validated**): right-click "Clear Location" zeroes a model's
+      map East/North on save (propagates from a study container or the
+      Studies node; orthogonal to results — regression-locked); a Vessel
+      whose material state is Saturated Liquid (`VesselCode` 2) reports
+      State **Liquid** regardless of the stored PhaseCode.
+- [x] **Global/Local Parameters + local weathers** (2026-07-18, **all
+      PHAST-validated**): default-vs-modified visibility (modified-only
+      display), transfer at whole-set / category / single-parameter
+      granularity with per-study local targeting and structure-mirroring
+      staging, parameter-change result stripping, the same-named-study
+      merge-donor fix, and per-study **local weathers** with full
+      Local-Parameters-style behavior — see the "Parameters (global +
+      study-local)" and "Local weathers" sections for the complete rules.
 - [ ] **Import-and-rename** a material (fresh unique name + `guidHandle`;
       PHAST enforces unique material names) — see [`HANDOFF.md`](HANDOFF.md).
       (Merging into an existing file is achievable today: load both files,
@@ -385,6 +412,128 @@ enabling).
 `7`, shown **bold**); PHAST computes the other from it (state `1`). `Building`
 backs PHAST's Indoor/Outdoor tab despite the name.
 
+**State** normally decodes the stored `PhaseCode`/`PhaseCodes`, but a Vessel whose
+material state is **Saturated Liquid** (`Discharge.VesselCode == 2`) reports
+**Liquid** regardless — it is a saturated liquid by definition, and PHAST may
+leave the stored PhaseCode at `0`/Vapor (pinned by
+`Sample_PressureAndTemperatureOptions.PSU`).
+
+A model's **map location** (the Geometry tab's East/North) lives on its
+`Geometry` child as single-element `Xcoords`/`Ycoords` arrays (SI metres). It is
+not shown in the field views, but a staged Vessel/Source with a location set can
+be **right-click → "Clear Location"** (toggles back with "Restore Location"),
+which zeroes both coordinates on save — the on-disk shape of a location-less
+model (pinned by `Sample_Location.PSU`; **PHAST-validated 2026-07-18**). The
+clear also propagates from a study container or the Studies node.
+
+### Parameters (global + study-local)
+
+Read-only by design (user call, 2026-07-18): the goal is **awareness of
+default vs. modified vs. local**, plus transfer — no editing.
+
+- On disk, the global set is the root `ParameterSet` "Parameters" with 14
+  `*RefData` **category** nodes ("General Parameters", "Flammable
+  Parameters", …); each parameter is one scalar attr on its category, using
+  the standard state codes: **7 = user-modified**, **6 = left at PHAST
+  default**. A state-6 stored value is a **placeholder (0), not the real
+  default** — PHAST substitutes its own at load — so the GUI shows the word
+  **"default"** (green), never the stored 0. Modified parameters show their
+  raw SI value in **bold**. (`RunState`/`ChildIndex`/`Expanded` are
+  bookkeeping, hidden; `Expanded` is the PHAST GUI's remembered
+  tree-expansion state, at state 7 even in untouched files.)
+- **Display**: the top-level row is labelled **Global Parameters** (the file
+  calls it just "Parameters") to distinguish it from the studies' Local
+  Parameters. It shows "n modified" / "default" in the Type column and,
+  since the defaulted list isn't valuable (user call), **expands only when
+  something is modified — and then shows only the modified categories and
+  fields** (camel-case attr names split for reading: `MaxReleaseDuration` →
+  "Max Release Duration"). A study's **Local Parameters** node appears
+  (first, before its models) **only when the study carries local
+  overrides** — a category node under the local set is a local override;
+  the empty default set stays hidden, and the row expands only when a local
+  value is actually modified.
+- **Local weathers** (pinned by `Sample_LocalWeathers.PSU`, 2026-07-18): a
+  per-study weather is a **Weather node parented directly to the Project**
+  — no folder wrapper. A study carrying local weathers shows them after
+  Local Parameters (before its models), each expanding to the same curated
+  fields as Global Weathers; they travel inside their Project subtree on
+  both writer paths, and `study_models` excludes them. They **function
+  like Local Parameters throughout**: right-click/drag a weather (global
+  or local) with a study targeted → it stages as that study's **local
+  weather** (grafted as a direct Project child on save,
+  `write_psu(local_weathers=)`, replacing a same-named local weather the
+  study already carried); with no target it stages as a Global Weather —
+  including copying a *local* weather out to the global folder (the writer
+  re-anchors it; a template-sourced local weather staged globally grafts
+  rather than keeping its block, which would dangle under its excluded
+  source Project). **Strips** are per-weather: replacing a same-named
+  local weather strips that case's wrappers from the study's models, and a
+  model whose source study had local weathers **missing at its
+  destination** loses those weathers' wrappers (their pointers can't
+  resolve); merely *adding* a weather strips nothing. The global
+  outline/writer scope to the **root-parented** WeatherFolder only.
+  **PHAST-validated 2026-07-18.** Display (user call): every tree groups a
+  study's weather cases under a **Local Weathers** node (like Local
+  Parameters), weathers A-Z inside; a study's fixed child order is **Local
+  Weathers, Local Parameters, then models A-Z**. Item counts throughout
+  the app read **[n]** (square brackets — parentheses read as PHAST
+  naming conventions).
+- **Transfer** (2026-07-18, **PHAST-validated** at both the whole-set and
+  single-param level): under Global Parameters or a study's Local
+  Parameters, the **whole set, a category (e.g. General Parameters), or an
+  individual modified parameter** can be right-clicked/dragged to the new
+  file. **Every copy folds into the new file's own tree structure** (user
+  call): a whole-set copy stages its modified categories directly — no
+  nested set row — and staging is **per category**, each category row
+  expanding to exactly the staged field rows; copying more params from the
+  same category merges into its row, and copying the whole category
+  upgrades it. On save they apply as **value edits (state 7) on the
+  class-matched category** of the template's global set. Modified values
+  only (defaults are placeholders and never transfer individually).
+  (`write_psu(params=)` — swapping in a whole foreign root set verbatim —
+  remains as writer API, PHAST-validated, but the GUI now always stages
+  folded category items instead.) **Study-local parameters travel with
+  their study automatically** (the Project subtree carries its Local
+  Parameters on both the kept and graft paths). Pinned by
+  `Sample_EmptyStudy` / `…GlobalParamChange` / `…AddLocalParam`.
+- **Remove at any level**: in the New File column, right-click **Remove**
+  works on the Global Parameters group row and a study's Local Parameters
+  row (removes everything staged under it), a staged category row, or an
+  **individual staged field row** (un-stages just that attr; the last one
+  removes its category item).
+- **Per-study local targeting** (2026-07-18): a parameter category or
+  individual modified parameter can be staged **into a specific study** —
+  drag it onto the study container, or right-click copy while that study is
+  **highlighted in the New File column** (same targeting as Vessel/Source
+  copies; with no study selected it goes to Global Parameters). The item
+  shows under the container's own **Local Parameters** row (mirroring the
+  source tree) and, on save, the category is **grafted under that study's
+  Local Parameters set** (`write_psu(local_params=)`) — replacing a
+  same-class category the study already carried, on the kept and graft
+  study paths alike. The same parameter can be staged into **several
+  studies**; staged local categories can also be drag-moved between
+  containers. A single-param subset reverts the category's other modified
+  attrs to left-at-default (state 6 + the 0 placeholder — the
+  `Sample_EmptyStudyAddLocalParam` shape, `psu.DEFAULT`). The whole
+  *global* set always stays a global transfer. **PHAST-validated
+  2026-07-18** — a combined save (vessel in two studies, a local category
+  targeted at one, plus a foreign global set) opened with the study-local
+  parameter and the modified global value both correct.
+- **Result stripping on parameter change** (user rule): **any** parameter
+  change invalidates the affected models' results, removed for **all**
+  weather cases — a foreign whole set or any foreign category/param item
+  destined for the global set strips every staged model; a study
+  **receiving staged local parameters** has its models stripped; and a
+  model landing in a study container whose donor's **local**-parameter
+  content differs from the model's own source study is stripped too (same
+  study → same locals → results kept).
+- **Same-named study merge keeps local scaffolding** (bug fixed 2026-07-18):
+  merging a copied study into an existing same-named container now
+  **upgrades the container's donor** to the study that carries Local
+  Parameters/local weathers (was silently dropping them when the first-
+  copied study had none); if both sides carry local scaffolding the first
+  is kept and a dialog says so.
+
 Values are stored SI; a **units dropdown** picks the display system (`UNIT_SYSTEMS`
 in `psu.py`) — **Default** (barg, °C, kg, m³, mm, m, kg/s, m/s, s) or **FACET**
 (psig, °F, lb, USgal, in, ft, lb/s, ft/s, s). Leak Size uses the small length
@@ -434,6 +583,10 @@ Enum decodings (unknown codes shown as `code <n>`):
 - **EventCode** (Type): `0` Catastrophic Rupture, `1` Line Rupture, `4` Leak,
   `5` Fixed Duration, `7` Long Pipeline
 - **PhaseCode/PhaseCodes** (State): `0` Vapor, `1` Liquid, `2` 2-Phase
+- **VesselCode** (Discharge, the material-state selection): `0` Atmospheric
+  pressure (P shows "Ambient"), `2` Saturated Liquid (P or T computed —
+  the "(saturated)" one; State reports **Liquid** regardless of the stored
+  PhaseCode) — from `Sample_PressureAndTemperatureOptions.PSU`
 - **Direction**: `0` Horizontal, `4` Horizontal Impingement
 - **PasqIndex** (Pasquill Stability): `1`=A, `2`=A/B, `3`=B, `4`=B/C, `5`=C,
   `6`=C/D, `7`=D, `8`=E, `9`=F, `10`=G (half-classes A–D; from
@@ -493,6 +646,11 @@ self-check asserts against them when present:
 | `Sample_Notes` | note on a Vessel/Source and on a mixture |
 | `Sample_PasquillStability` | PasqIndex → A..G (with half-classes) + weather note |
 | `Sample_Bund` | bund = `LocationData.Dike`; area `LocationData.DikeArea` (only present once set); height model's `PoolVapnParameters.BundHeight` (vessels 'Bund' 123 m²/0.5 m vs 'NoBund') |
+| `Sample_Location` | a model's map position = `Geometry.Xcoords`/`Ycoords` (East/North, single-element arrays; vessel 'VesselLocation' 150/250 ft vs 'VesselNoLocation' 0/0). Clearing a location zeroes both (arrays stay) |
+| `Sample_EmptyStudyGlobalParamChange` | a global parameter change = the attr flips state 6→7 on its `*RefData` category node (`GeneralRefData.MaxReleaseDuration` → 600 s). State-6 stored values are **placeholders (0), not the real defaults** |
+| `Sample_EmptyStudyAddLocalParam` | adding a study-local parameter = a copy of the category node inserted under the study's `Local Parameters` set (`FlammableMassRefData` with `LFLFracToFinish` 0.4 at state 7, everything else state 6). Empty `Local Parameters` = no local overrides |
+| `Sample_LocalWeathers` | a study-local weather = a `Weather` node parented **directly to the Project** (no folder wrapper); two studies with 'New Weather' / 'New Weather 2', global folder unaffected |
+| `Sample_PressureAndTemperatureOptions` | also pins `Discharge.VesselCode`: `0` = Atmospheric (Ambient), `2` = Saturated Liquid (State reports Liquid regardless of the stored PhaseCode) |
 | `Sample_EmptyStudy` | a fresh PHAST file: empty study = `Project` + `Local Parameters` only; **zero** streamTypes/registry components (a material-less file is legitimate); 3 default weathers. Writer self-check grafts a full study + materials into it cross-file |
 | `Sample_EmptyStudyNoWeather` | a PHAST-saved file with an **empty `WeatherFolder`** — a zero-weather file is legitimate, matching the writer's output when no weathers are staged |
 | `Sample_SavedResults` | one vessel, run + saved: 8 `Success` wrappers (one per calc × weather) holding every `*Results` node |
@@ -509,7 +667,8 @@ Editing a model's independent input invalidates the values PHAST derived
 from it. PHAST's own behavior is to **delete** what an input change makes
 stale (results outright, dependent caches recomputed on load) — our writer
 mimics it, scoped to exactly what each edit touches (user decisions
-2026-07-11, all but Mass/Volume PHAST-validated). Two coupled effects:
+2026-07-11, all paths PHAST-validated — Mass/Volume on 2026-07-18). Two
+coupled effects:
 **dependent-value staling** (a stored value is marked null so it can't be
 read as real) and **result stripping** (saved-result wrappers dropped).
 

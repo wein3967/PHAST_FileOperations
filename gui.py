@@ -37,6 +37,22 @@ SECTION_FN = {"IN": psu.model_inputs, "DG": psu.model_discharge,
 DISCHARGE_LABELS = {lab for lab, *_ in psu._DISCHARGE_FIELDS}
 
 
+def _is_param(s: dict) -> bool:
+    """A staged parameter item (category/param subset) — its root node is a
+    *RefData category. Lives in the Parameters group (global destination) or
+    a study container (local destination); excluded wherever a container's
+    staged items are assumed to be Vessels/Sources."""
+    return s["ws"].nodes[s["ids"][0]].cls.endswith("RefData")
+
+
+def _non_model(s: dict) -> bool:
+    """A staged item in a study container that is NOT a Vessel/Source: a
+    local parameter category or a local weather (a Weather staged into a
+    container becomes that study's local weather)."""
+    cls = s["ws"].nodes[s["ids"][0]].cls
+    return cls.endswith("RefData") or cls == "Weather"
+
+
 class CellTip:
     """Hover tooltip showing a Treeview cell's full text whenever the column is
     too narrow to display it. Attach once per tree; covers the #0 tree column,
@@ -48,8 +64,11 @@ class CellTip:
         self.cell = (None, None)
         self._bold = None   # lazy bold copy of the default font, for "input" rows
         tree.bind("<Motion>", self._motion, add="+")
+        # these also reset the remembered cell — otherwise re-hovering the
+        # cell the mouse left from would early-return in _motion and the tip
+        # would never reappear (the "inconsistent tooltip" bug)
         for seq in ("<Leave>", "<ButtonPress>", "<MouseWheel>"):
-            tree.bind(seq, lambda e: self._hide(), add="+")
+            tree.bind(seq, lambda e: self._hide(reset=True), add="+")
 
     def text(self, iid, col) -> str:
         """The full text of a cell; col is a display id ('#0', '#1', ...)."""
@@ -68,7 +87,9 @@ class CellTip:
             except tk.TclError:
                 f = tkfont.nametofont("TkDefaultFont")
             return f.measure(text) + 16 > self.tree.column(col, "width")
-        if "input" in self.tree.item(iid, "tags"):   # bold rows render wider
+        # bold rows render wider — "input" (user-set) AND "edited" (staged
+        # edit) both use the bold font
+        if {"input", "edited"} & set(self.tree.item(iid, "tags")):
             if self._bold is None:
                 self._bold = tkfont.nametofont("TkDefaultFont").copy()
                 self._bold.configure(weight="bold")
@@ -104,10 +125,12 @@ class CellTip:
                  borderwidth=1, justify="left", wraplength=480).pack()
         tw.wm_geometry(f"+{e.x_root + 12}+{e.y_root + 12}")
 
-    def _hide(self):
+    def _hide(self, reset=False):
         if self.tip is not None:
             self.tip.destroy()
             self.tip = None
+        if reset:               # forget the cell so re-hovering it re-shows
+            self.cell = (None, None)
 
 
 class DragCopy:
@@ -309,9 +332,13 @@ class TreeColumn(ttk.Frame):
         self.tree = ttk.Treeview(self, columns=[c[0] for c in self.COLUMNS],
                                  selectmode=selectmode, height=30)
         self.tree.heading("#0", text="Name")
+        # minwidths keep the columns readable in a narrow frame — beyond
+        # them the tree overflows sideways and the horizontal bar takes over
+        self.tree.column("#0", minwidth=150)
         for cid, hdg, width, stretch in self.COLUMNS:
             self.tree.heading(cid, text=hdg)
-            self.tree.column(cid, width=width, anchor="e", stretch=stretch)
+            self.tree.column(cid, width=width, anchor="e", stretch=stretch,
+                             minwidth=min(width, 100))
         # green = unfrozen (uses PHAST defaults), red = frozen (saved in file).
         self.tree.tag_configure("unfrozen", foreground="#0a7d28")
         self.tree.tag_configure("frozen", foreground="#b00020")
@@ -325,7 +352,9 @@ class TreeColumn(ttk.Frame):
         # blue bold = a staged edit pending in the New File column
         self.tree.tag_configure("edited", foreground="#0b5394", font=_bold)
         vsb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
+        hsb = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        hsb.pack(side="bottom", fill="x")   # before tree/vsb so it spans the frame
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewOpen>>", self._expand)
@@ -344,6 +373,11 @@ class TreeColumn(ttk.Frame):
     def _edited_value(self, label: str) -> str | None:
         """Staged-edit overlay for a field row; NewFileColumn overrides it."""
         return None
+
+    def _param_fields(self, node) -> list:
+        """A parameter category's displayable fields (modified only);
+        NewFileColumn narrows this to a staged item's attr subset."""
+        return [f for f in psu.param_rows(self.ws, node) if f.state == "input"]
 
     # --- inserting rows ---
     def _new_iid(self) -> str:
@@ -373,12 +407,23 @@ class TreeColumn(ttk.Frame):
                 mole, mass = (("Basis", calc) if type_text.startswith("mole")
                               else (calc, "Basis"))
                 vals = (type_text, mole, mass)
-        text = f"{view.label} ({view.count})" if view.count is not None else view.label
+        elif view.kind == "params" and view.real_id is not None:
+            # awareness at a glance: how many global parameters are user-set
+            n = psu.modified_params(self.ws, self.ws.nodes[view.real_id])
+            type_text = f"{n} modified" if n else "default"
+            tags = ("input",) if n else ()
+        # counts use [n], not (n) — parentheses read as PHAST naming (user call)
+        text = f"{view.label} [{view.count}]" if view.count is not None else view.label
         self.tree.insert(parent, "end", iid=iid, text=text,
                          values=vals or (type_text,), tags=tags)
         if view.kind == "pure":   # a Pure shows only its note, never its raw subtree
             has = view.real_id is not None and \
                 bool(psu.note(self.ws, self.ws.nodes[view.real_id]))
+        elif view.kind == "params":
+            # defaulted parameters aren't valuable (user call) — expandable
+            # only when something is actually modified
+            has = view.real_id is not None and \
+                psu.modified_params(self.ws, self.ws.nodes[view.real_id]) > 0
         else:
             has = bool(view.children) if view.children is not None \
                 else (view.real_id is not None and bool(self.ws.child_ids(view.real_id)))
@@ -418,7 +463,7 @@ class TreeColumn(ttk.Frame):
                                   else ("Calc.", "Basis"))
                     vals = (fld.value, mole, mass)
                 rows = psu.model_material(self.ws, self.ws.nodes[model_id])[1]
-                text = f"Material ({len(rows) - 1})" if rows else "Material"  # minus Note
+                text = f"Material [{len(rows) - 1}]" if rows else "Material"  # minus Note
                 self.tree.insert(parent, "end", iid=mat, text=text,
                                  values=vals, tags=tags)
                 self.tree.insert(mat, "end", iid=mat + ".__", text="…")  # expandable
@@ -503,6 +548,26 @@ class TreeColumn(ttk.Frame):
             if txt:
                 self.tree.insert(iid, "end", iid=f"{iid}.n", text="Note", values=(txt,))
             return
+        # A ParameterSet (Global Parameters or a study's Local Parameters)
+        # expands to its parameter-category rows, each expanding to its
+        # MODIFIED parameters only (bold values) — categories and fields
+        # still at their defaults are hidden outright, the defaulted list
+        # isn't valuable (user call). Read-only by design.
+        if node is not None and node.cls == "ParameterSet":
+            for cat in psu.param_categories(self.ws, node):
+                n_mod = sum(1 for f in psu.param_rows(self.ws, cat)
+                            if f.state == "input")
+                if not n_mod:
+                    continue
+                cid = self._mk(str(cat.id))
+                self.tree.insert(iid, "end", iid=cid, text=cat.name,
+                                 values=(f"{n_mod} modified",),
+                                 tags=("input",))
+                self.tree.insert(cid, "end", iid=cid + ".__", text="…")
+            return
+        if node is not None and node.cls.endswith("RefData"):
+            self._insert_fields(iid, self._param_fields(node))
+            return
         # A Weather node expands to its curated fields, not its WeatherParameters child.
         if node is not None and node.cls == "Weather":
             self._insert_weather(iid, node)
@@ -527,8 +592,32 @@ class TreeColumn(ttk.Frame):
                              tags=("edited",) if ev is not None else ())
             self._after_sections()
             return
-        # A Study shows its models A-Z, without the Local Parameters node.
+        # A Study shows, in this fixed order (user call): a **Local
+        # Weathers** node (the study's Weather children — direct Project
+        # children on disk, pinned by Sample_LocalWeathers — nested A-Z,
+        # each expanding to the Global Weathers fields), the **Local
+        # Parameters** node (only when the study carries local overrides;
+        # expands only when a value is modified), then the models A-Z.
         if node is not None and node.cls == "Project":
+            lws = sorted(psu.local_weathers(self.ws, real_id),
+                         key=lambda n: n.name.lower())
+            if lws:
+                lwid = self._mk(f"LW{real_id}")
+                self.tree.insert(iid, "end", iid=lwid,
+                                 text=f"Local Weathers [{len(lws)}]",
+                                 values=("local",))
+                for lw in lws:
+                    self._insert_real(lwid, lw.id)
+            lp = psu.local_params(self.ws, real_id)
+            if lp is not None and psu.param_categories(self.ws, lp):
+                n_mod = psu.modified_params(self.ws, lp)
+                lpid = self._mk(str(lp.id))
+                self.tree.insert(iid, "end", iid=lpid,
+                                 text=lp.name or "Local Parameters",
+                                 values=(f"{n_mod} modified" if n_mod
+                                         else "local",),
+                                 tags=("input",) if n_mod else ())
+                self._placeholder(lpid, n_mod > 0)
             for m in psu.study_models(self.ws, real_id):
                 self._insert_real(iid, m.id)
             return
@@ -644,6 +733,19 @@ class FileColumn(TreeColumn):
             n = self.ws.nodes[int(iid)]
             if n.cls in ("Vessel", "Source", "Weather"):
                 return (n.cls, n)
+            if n.cls == "ParameterSet":     # a study's Local Parameters row
+                return ("params_set", n)
+            if n.cls.endswith("RefData"):   # a parameter category row
+                return ("params_cat", n)
+        # an individual modified-parameter row: "<category id>.<j>" where j
+        # indexes the category's modified params (the only fields shown)
+        head, _, j = iid.partition(".")
+        if head.isdigit() and j.isdigit():
+            n = self.ws.nodes.get(int(head))
+            if n is not None and n.cls.endswith("RefData"):
+                mods = psu.modified_param_attrs(self.ws, n)
+                if int(j) < len(mods):
+                    return ("params_val", (n, mods[int(j)][0]))
         return None
 
     def copy_targets(self, iid) -> tuple:
@@ -719,9 +821,12 @@ class NewFileColumn(TreeColumn):
         # everything starts collapsed and stays as the user toggles it; staging
         # never opens a row (new rows are inserted closed)
         for g in self.GROUPS:
-            self.tree.insert("", "end", iid=g, text=f"{g} (0)")
+            # group KEY stays "Parameters" (iids, staging, save); only the
+            # display text says Global, matching the outline (user call)
+            disp = "Global Parameters" if g == "Parameters" else g
+            self.tree.insert("", "end", iid=g, text=f"{disp} [0]")
         for g in ("Pures", "Mixtures"):
-            self.tree.insert("Materials", "end", iid=g, text=f"{g} (0)")
+            self.tree.insert("Materials", "end", iid=g, text=f"{g} [0]")
         self.tree.item("Materials", text="Materials")
         self._menu = tk.Menu(self, tearoff=0)
         for label, cmd in (("Add Study", self._add_study_dialog),
@@ -730,12 +835,14 @@ class NewFileColumn(TreeColumn):
                            ("Revert to Source", self._revert),
                            ("Change to Unfrozen", self._toggle_unfreeze),
                            ("Remove Results", self._toggle_results),
+                           ("Clear Location", self._toggle_location),
                            ("Remove", self._remove)):
             self._menu.add_command(label=label, command=cmd)
         self._edit_ctx = None      # (staged item, its node, field label)
         self._rename_ctx = None    # ("container", iid) | ("staged", item)
         self._bulk_ctx = None      # [staged items] for a multi-selection edit
         self._results_ctx = None   # ("models"|"weathers", [items]) for results
+        self._location_ctx = None  # [staged model items] with a map location
         self._unfreeze_ctx = None  # [staged Pure items] (frozen-source) to force
         self._add_study_ok = False
         self._copy_study_ctx = None   # a study container iid to clone
@@ -763,6 +870,18 @@ class NewFileColumn(TreeColumn):
     def _edited_value(self, label: str) -> str | None:
         s = self._ns.get(self._cur)
         return None if s is None else self._overlay(s, label, self._seg)
+
+    def _param_fields(self, node) -> list:
+        """A staged category with an attr subset shows only those fields."""
+        fields = super()._param_fields(node)
+        s = self._ns.get(self._cur)
+        if s is not None and s.get("attrs") is not None \
+                and s["ids"] and s["ids"][0] == node.id:
+            keep = {lab for a, lab, _ in
+                    psu.modified_param_attrs(s["ws"], node)
+                    if a in s["attrs"]}
+            fields = [f for f in fields if f.label in keep]
+        return fields
 
     def _overlay(self, s: dict, label: str, seg=None) -> str | None:
         """The staged-edit display value for one field of a staged object, or
@@ -830,6 +949,7 @@ class NewFileColumn(TreeColumn):
     def _modified(self, s: dict) -> bool:
         return bool(s.get("edits")) or s.get("strip_results") \
             or s.get("strip_results_weather") or s.get("unfreeze") \
+            or s.get("clear_location") \
             or s["label"] != s["ws"].nodes[s["ids"][0]].name
 
     def _pure_badge(self, s: dict) -> tuple[str, tuple]:
@@ -943,27 +1063,126 @@ class NewFileColumn(TreeColumn):
                 and group not in self.containers:
             return
         label = {s["iid"]: s["label"] for s in self.staged}
-        key = lambda i: label.get(i, self.tree.item(i, "text")).lower()
+        # fixed study order (user call): Local Weathers, Local Parameters,
+        # then the models A-Z; weathers inside the LW row also sort A-Z
+        byl = lambda i: label.get(i, self.tree.item(i, "text")).lower()
+        key = lambda i: (0 if i.startswith("LW") else
+                         1 if i.startswith("LP") else 2, byl(i))
         for pos, i in enumerate(sorted(self.tree.get_children(group), key=key)):
             self.tree.move(i, group, pos)
+        lw = f"LW{group}"
+        if self.tree.exists(lw):
+            for pos, i in enumerate(sorted(self.tree.get_children(lw), key=byl)):
+                self.tree.move(i, lw, pos)
 
     def stage_view(self, ws, view: psu.View, fname, group) -> bool:
         """Stage a curated View (study / pure / mixture / params)."""
         return self._stage(ws, group, view.label, fname, view.ids,
                            lambda g: self._insert_view(g, view))
 
+    def stage_params(self, ws, kind, obj, fname, group="Parameters") -> bool:
+        """Stage a parameter category ("cat" = a *RefData node) or one
+        modified parameter ("val" = (RefData node, attr)). Staged per
+        CATEGORY so the New File tree mirrors the source structure
+        (category row -> its staged field rows): a "val" adds one attr to
+        the category's staged subset (s["attrs"]), a "cat" stages all its
+        modified attrs (attrs absent = all). `group` = "Parameters" (global
+        destination: value edits on the new file's global set) or a study
+        container iid (LOCAL destination: the category lands under that
+        study's Local Parameters on save, shown under a "Local Parameters"
+        display row in the container)."""
+        if kind == "cat":
+            node, attr = obj, None
+        else:
+            node, attr = obj
+        mods = psu.modified_param_attrs(ws, node)
+        if attr is not None and not any(a == attr for a, _, _ in mods):
+            return False
+        prev = self.find_staged(group, node.name)
+        if prev is not None:
+            if prev["ws"] is not ws or prev.get("attrs") is None \
+                    or (attr is not None and attr in prev["attrs"]):
+                return False   # other-file same-name, whole category already
+                               # staged, or this attr already staged
+            if attr is None:
+                prev.pop("attrs")          # upgrade subset -> whole category
+            else:
+                prev["attrs"].add(attr)
+            n = len(mods) if prev.get("attrs") is None else len(prev["attrs"])
+            self.tree.set(prev["iid"], "cls", f"{n} modified")
+            kids = self.tree.get_children(prev["iid"])
+            if kids and not kids[0].endswith(".__"):   # re-render if expanded
+                self.tree.delete(*kids)
+                self.tree.insert(prev["iid"], "end",
+                                 iid=prev["iid"] + ".__", text="…")
+            return True
+
+        def ins(g):
+            parent = g
+            if g in self.containers:   # local: nest under the study's
+                parent = f"LP{g}"      # "Local Parameters" display row
+                if not self.tree.exists(parent):
+                    self.tree.insert(g, 0, iid=parent,
+                                     text="Local Parameters", values=("local",))
+            iid = self._mk(str(node.id))
+            self.tree.insert(parent, "end", iid=iid, text=node.name,
+                             values=(f"{len(mods) if attr is None else 1} "
+                                     "modified",), tags=("input",))
+            self.tree.insert(iid, "end", iid=iid + ".__", text="…")
+            return iid
+        ok = self._stage(ws, group, node.name, fname, [node.id], ins)
+        if ok and attr is not None:
+            self.find_staged(group, node.name)["attrs"] = {attr}
+        return ok
+
     def stage_node(self, ws, node, fname, group) -> bool:
-        """Stage a real node (Vessel/Source under a study group, or Weather)."""
-        return self._stage(ws, group, node.name, fname, [node.id],
-                           lambda g: self._insert_real(g, node.id))
+        """Stage a real node (Vessel/Source under a study group, or Weather).
+        A Weather staged into a study container nests under that study's
+        'Local Weathers' display row, mirroring the source tree."""
+        def ins(g):
+            parent = g
+            if g in self.containers and node.cls == "Weather":
+                parent = f"LW{g}"
+                if not self.tree.exists(parent):
+                    self.tree.insert(g, 0, iid=parent, text="Local Weathers",
+                                     values=("local",))
+            return self._insert_real(parent, node.id)
+        return self._stage(ws, group, node.name, fname, [node.id], ins)
+
+    @staticmethod
+    def _study_locals(ws, pid) -> bool:
+        """Whether a source study carries local scaffolding worth keeping:
+        local-parameter categories or local weathers."""
+        if ws is None or pid is None:
+            return False
+        lp = psu.local_params(ws, pid)
+        if lp is not None and psu.param_categories(ws, lp):
+            return True
+        return bool(psu.local_weathers(ws, pid))
 
     def add_study(self, ws, view: psu.View, fname) -> str:
         """A staged Study container named after the source study; its models
         are staged into it individually (so they can be targeted, removed and
-        dueled one by one). Same-named studies merge into one container."""
+        dueled one by one). Same-named studies merge into one container.
+        The container's donor project supplies the study scaffolding (incl.
+        Local Parameters / local weathers) — on a merge, a donor WITH local
+        scaffolding wins over one without (was silently dropping the second
+        study's Local Parameters); both having it keeps the first and says so."""
         low = view.label.lower()
         for iid, c in self.containers.items():
             if c["label"].lower() == low:
+                inc = self._study_locals(ws, view.ids[0] if view.ids else None)
+                cur = self._study_locals(c["ws"], c["ids"][0] if c["ids"] else None)
+                if inc and not cur:
+                    c.update(ws=ws, ids=list(view.ids), src=fname)
+                    self.tree.set(iid, "src", fname)
+                elif inc and cur and c["ws"] is not ws:
+                    messagebox.showinfo(
+                        "Copy to new file",
+                        f"Study {view.label!r} merged into the staged study; its "
+                        f"Local Parameters/Weathers were kept from {c['src']!r}. "
+                        "Remove the staged study and copy this one first if you "
+                        "want this file's local scaffolding instead.")
                 return iid
         self._sc += 1
         iid = f"study{self._sc}"
@@ -1094,13 +1313,27 @@ class NewFileColumn(TreeColumn):
         if self.find_staged(target, s["label"]) is not None:
             return False
         s["group"] = target
-        self.tree.move(s["iid"], target, "end")
+        if _non_model(s):   # local params/weathers nest under the target's
+            pref, disp = (("LP", "Local Parameters") if _is_param(s)
+                          else ("LW", "Local Weathers"))
+            old_row = self.tree.parent(s["iid"])
+            row = f"{pref}{target}"
+            if not self.tree.exists(row):
+                self.tree.insert(target, 0, iid=row, text=disp,
+                                 values=("local",))
+            self.tree.move(s["iid"], row, "end")
+            if old_row.startswith(("LP", "LW")) \
+                    and not self.tree.get_children(old_row):
+                self.tree.delete(old_row)
+        else:
+            self.tree.move(s["iid"], target, "end")
         self._sort_group(target)
         if old == "newstudy" and not self.tree.get_children("newstudy"):
             self.remove_container("newstudy")   # emptied generated study
         else:
             self._mark_container(old)
-        self._refresh_marks(s)
+        if not _is_param(s):
+            self._refresh_marks(s)   # model edit markers; params carry none
         self.on_change()
         return True
 
@@ -1129,8 +1362,10 @@ class NewFileColumn(TreeColumn):
         return "newstudy"
 
     def _recount(self, group):
-        base = self.tree.item(group, "text").rsplit(" (", 1)[0]
-        self.tree.item(group, text=f"{base} ({len(self.tree.get_children(group))})")
+        base = self.tree.item(group, "text").rsplit(" [", 1)[0]
+        n = len([c for c in self.tree.get_children(group)   # the Local
+                 if not c.startswith(("LP", "LW"))])  # Parameters/Weathers
+        self.tree.item(group, text=f"{base} [{n}]")   # rows aren't items
         self.on_change()   # every stage/remove passes through here
 
     def _resolve_models(self, sel) -> list[dict]:
@@ -1145,8 +1380,8 @@ class NewFileColumn(TreeColumn):
                       if i in self.containers
                       else [byiid[i]] if i in byiid
                       and byiid[i]["group"] in self.containers else []):
-                if id(s) not in seen:
-                    seen.add(id(s))
+                if id(s) not in seen and not _non_model(s):
+                    seen.add(id(s))   # local params/weathers aren't models
                     out.append(s)
         return out
 
@@ -1161,6 +1396,14 @@ class NewFileColumn(TreeColumn):
                 if s.get("strip_results")
                 or psu.result_wrappers(s["ws"], s["ws"].nodes[s["ids"][0]])]
         return ("models", mods) if mods else None
+
+    def _location_target(self, models):
+        """Staged models that have a map location set (or already flagged to
+        clear it) — the target of Clear/Restore Location; None if none."""
+        locs = [s for s in models
+                if s.get("clear_location")
+                or psu.model_location(s["ws"], s["ws"].nodes[s["ids"][0]])[0]]
+        return locs or None
 
     def _compute_ctx(self, iid):
         """Populate _bulk_ctx / _edit_ctx / _rename_ctx / _results_ctx /
@@ -1184,6 +1427,15 @@ class NewFileColumn(TreeColumn):
         self._edit_ctx = self._edit_target(iid) if self._bulk_ctx is None else None
         self._rename_ctx = self._rename_target(iid)
         self._results_ctx = self._results_target(sel, models, wxs)
+        # Clear Location also propagates from the top-level "Studies" node (every
+        # staged model under every container); individual containers already
+        # expand via _resolve_models above
+        loc_models = models
+        if "Studies" in sel:
+            seen = {id(s) for s in loc_models}
+            loc_models = loc_models + [s for s in self._resolve_models(self.containers)
+                                       if id(s) not in seen]
+        self._location_ctx = self._location_target(loc_models)
         # force-Unfrozen: staged Pures whose source is Frozen (or already forced)
         pures = [byiid[i] for i in sel if i in byiid and byiid[i]["group"] == "Pures"]
         forceable = [s for s in pures if s.get("unfreeze")
@@ -1204,7 +1456,8 @@ class NewFileColumn(TreeColumn):
         self._compute_ctx(iid)
         editable = self._edit_ctx is not None or self._bulk_ctx is not None
         removable = iid in self.containers \
-            or any(s["iid"] == iid for s in self.staged)
+            or any(s["iid"] == iid for s in self.staged) \
+            or self._param_rm(iid) is not None
         res_label = "Remove Results"
         if self._results_ctx is not None:
             kind, items = self._results_ctx
@@ -1215,20 +1468,26 @@ class NewFileColumn(TreeColumn):
                      if self._unfreeze_ctx and all(s.get("unfreeze")
                                                    for s in self._unfreeze_ctx)
                      else "Change to Unfrozen")
+        loc_label = ("Restore Location"
+                     if self._location_ctx and all(s.get("clear_location")
+                                                   for s in self._location_ctx)
+                     else "Clear Location")
         # 0 Add Study | 1 Copy Study | 2 Edit… | 3 Rename… |
         # 4 Revert to Source | 5 Change/Restore Frozen |
-        # 6 Remove/Restore Results | 7 Remove
+        # 6 Remove/Restore Results | 7 Clear/Restore Location | 8 Remove
         states = (self._add_study_ok, self._copy_study_ctx is not None,
                   editable, self._rename_ctx is not None,
                   self._revert_ctx is not None,
                   self._unfreeze_ctx is not None,
-                  self._results_ctx is not None, removable)
+                  self._results_ctx is not None,
+                  self._location_ctx is not None, removable)
         if not any(states):
             return
         for i, ok in enumerate(states):
             self._menu.entryconfig(i, state="normal" if ok else "disabled")
         self._menu.entryconfig(5, label=frz_label)
         self._menu.entryconfig(6, label=res_label)
+        self._menu.entryconfig(7, label=loc_label)
         try:
             self._menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1248,6 +1507,18 @@ class NewFileColumn(TreeColumn):
         on = not all(s.get(flag) for s in items)
         for s in items:
             s[flag] = on
+            self._refresh_marks(s)
+        self.on_change()
+
+    def _toggle_location(self):
+        """Flag/unflag clearing a staged model's map location (East/North set
+        to 0 by write_psu on save — the VesselNoLocation shape). Toggles back
+        with Restore Location."""
+        if self._location_ctx is None:
+            return
+        on = not all(s.get("clear_location") for s in self._location_ctx)
+        for s in self._location_ctx:
+            s["clear_location"] = on
             self._refresh_marks(s)
         self.on_change()
 
@@ -1650,6 +1921,7 @@ class NewFileColumn(TreeColumn):
         if scope == "all":
             s.pop("strip_results", None)
             s.pop("strip_results_weather", None)
+            s.pop("clear_location", None)
             if s.get("unfreeze"):
                 s["unfreeze"] = False
                 self._refresh_pure(s)
@@ -1728,6 +2000,15 @@ class NewFileColumn(TreeColumn):
                     ov is not None)
             elif node.cls == "Weather":
                 fields("Weather", psu.weather_fields(ws, node, self.units))
+            elif node.cls == "ParameterSet":     # staged whole global set
+                for cat in psu.param_categories(ws, node):
+                    for _, lab, val in psu.modified_param_attrs(ws, cat):
+                        put(group, s["label"], cat.name, lab, val)
+            elif node.cls.endswith("RefData"):   # staged category / param subset
+                for attr, lab, val in psu.modified_param_attrs(ws, node):
+                    if s.get("attrs") is not None and attr not in s["attrs"]:
+                        continue
+                    put(group, s["label"], node.name, lab, val)
             elif node.cls == "streamType":
                 if psu.is_pure(node):
                     frozen = node.name in psu.frozen_chemicals(ws)
@@ -1813,6 +2094,11 @@ class NewFileColumn(TreeColumn):
             out.append("saved results removed")
         if s.get("strip_results_weather"):
             out.append("saved results removed file-wide for this weather case")
+        if s.get("clear_location"):
+            has, east, north = psu.model_location(s["ws"], node)
+            conv, ul = self.units["height"]
+            out.append(f"location cleared (was {conv(east):.4g}, "
+                       f"{conv(north):.4g} {ul})")
         return out
 
     def change_log(self, name: str) -> str:
@@ -1952,9 +2238,18 @@ class NewFileColumn(TreeColumn):
             if iid in self.containers:
                 self.remove_container(iid)
                 continue
+            rm = self._param_rm(iid)   # a parameter-tree level (group row /
+            if rm is not None:         # LP row / a staged field row)
+                if rm[0] == "items":
+                    for s in rm[1]:
+                        if s in self.staged:
+                            self.remove_staged(s)
+                else:
+                    self._remove_param_attr(rm[1], rm[2])
+                continue
             s = next((s for s in self.staged if s["iid"] == iid), None)
             if s is not None:
-                group = self.tree.parent(s["iid"])
+                group = s["group"]   # (tree parent may be an LP display row)
                 self.remove_staged(s)
                 if group == "newstudy" and not self.tree.get_children(group):
                     self.remove_container(group)   # emptied generated study
@@ -1969,12 +2264,64 @@ class NewFileColumn(TreeColumn):
         self._recount("Studies")
 
     def remove_staged(self, s: dict):
-        group = self.tree.parent(s["iid"])
+        parent = self.tree.parent(s["iid"])
         self.staged.remove(s)
         self.views.pop(s["iid"], None)
         self.tree.delete(s["iid"])
-        self._recount(group)
-        self._mark_container(group)   # may unmark once modified children go
+        if parent.startswith(("LP", "LW")) \
+                and not self.tree.get_children(parent):
+            self.tree.delete(parent)   # emptied Local Params/Weathers row
+        self._recount(s["group"])
+        self._mark_container(s["group"])  # may unmark once modified children go
+
+    def _param_rm(self, iid):
+        """What Remove means on a parameter/weather-tree row that isn't
+        itself a staged item: the Global Parameters group row or a study's
+        Local Parameters / Local Weathers display row -> every item under
+        it; a field row inside a staged category -> that one staged attr.
+        None otherwise."""
+        if iid == "Parameters":
+            items = [s for s in self.staged if s["group"] == "Parameters"]
+            return ("items", items) if items else None
+        if iid.startswith("LP") and iid[2:] in self.containers:
+            items = [s for s in self.staged
+                     if s["group"] == iid[2:] and _is_param(s)]
+            return ("items", items) if items else None
+        if iid.startswith("LW") and iid[2:] in self.containers:
+            items = [s for s in self.staged if s["group"] == iid[2:]
+                     and s["ws"].nodes[s["ids"][0]].cls == "Weather"]
+            return ("items", items) if items else None
+        if not self.tree.exists(iid):
+            return None
+        parent = self.tree.parent(iid)
+        s = next((s for s in self.staged if s["iid"] == parent), None)
+        if s is not None and _is_param(s):
+            lab = self.tree.item(iid, "text")
+            node = s["ws"].nodes[s["ids"][0]]
+            attr = next((a for a, l, _ in
+                         psu.modified_param_attrs(s["ws"], node)
+                         if l == lab), None)
+            if attr is not None:
+                return ("attr", s, attr)
+        return None
+
+    def _remove_param_attr(self, s: dict, attr: str):
+        """Un-stage one attr of a staged parameter category; the last one
+        removes the category item itself."""
+        node = s["ws"].nodes[s["ids"][0]]
+        mods = [a for a, _, _ in psu.modified_param_attrs(s["ws"], node)]
+        attrs = set(mods) if s.get("attrs") is None else set(s["attrs"])
+        attrs.discard(attr)
+        if not attrs:
+            self.remove_staged(s)
+            return
+        s["attrs"] = attrs
+        self.tree.set(s["iid"], "cls", f"{len(attrs)} modified")
+        kids = self.tree.get_children(s["iid"])
+        if kids:                       # re-render the remaining fields lazily
+            self.tree.delete(*kids)
+            self.tree.insert(s["iid"], "end", iid=s["iid"] + ".__", text="…")
+        self.on_change()
 
 
 class App(tk.Tk):
@@ -2116,16 +2463,30 @@ class App(tk.Tk):
         studies, materials, weathers, params = [], [], [], None
         for iid, c in nc.containers.items():
             models = [(s["ws"], s["ids"][0]) for s in nc.staged
-                      if s["group"] == iid]
+                      if s["group"] == iid and not _non_model(s)]
             studies.append((c["label"], c["ws"],
                             c["ids"][0] if c["ids"] else None, models))
+        # parameter/weather items staged INTO a study container become that
+        # study's LOCAL parameters / local weathers
+        local_specs, local_wx = {}, {}
+        for s in nc.staged:
+            if s["group"] not in nc.containers:
+                continue
+            lbl = nc.containers[s["group"]]["label"]
+            if _is_param(s):
+                local_specs.setdefault(lbl, []).append(
+                    (s["ws"], s["ids"][0],
+                     set(s["attrs"]) if s.get("attrs") is not None else None))
+            elif s["ws"].nodes[s["ids"][0]].cls == "Weather":
+                local_wx.setdefault(lbl, []).append((s["ws"], s["ids"][0]))
         for s in nc.staged:
             if s["group"] in ("Pures", "Mixtures"):
                 materials.append((s["ws"], s["ids"][0]))
             elif s["group"] == "Global Weathers":
                 weathers.append((s["ws"], s["ids"][0]))
-            elif s["group"] == "Parameters":
-                params = (s["ws"], s["ids"][0])
+            # (whole-set copies fold into category items on staging, so the
+            # Parameters group holds only RefData items -> edits below; the
+            # writer's params= swap stays API-only)
         # staged renames: a model whose label differs from its source name gets
         # its -XO line rewritten; a renamed study flows in via its container
         # label (the writer's graft-rename path, same as New Study)
@@ -2151,18 +2512,103 @@ class App(tk.Tk):
                                 for lab in s.get("edits") or {}))}
         disch_inputs = {"Pressure", "Temperature", "Leak Size"}
         # ponytail: + Mass/Volume here if they ever become editable
+        # any Parameters change — a foreign whole set, or a staged category/
+        # single-param value from another file — invalidates every staged
+        # model's saved results (computed under the old set; user rule:
+        # removed for all weather cases), so strip them all
+        granular = [s for s in nc.staged if s["group"] == "Parameters"
+                    and s["ws"].nodes[s["ids"][0]].cls.endswith("RefData")]
+        foreign_params = (params is not None and params[0] is not template) \
+            or any(s["ws"] is not template for s in granular)
+
+        # LOCAL parameters changing for a study also invalidate its models'
+        # results (user rule): a model landing in a container whose donor
+        # study's local-param content differs from the model's own source
+        # study gets a full strip. Same study -> same locals -> no strip.
+        def _local_sig(ws, pid):
+            # LOCAL PARAMETERS only — local-weather differences are handled
+            # per-weather below (adding a weather never invalidates results)
+            if ws is None or pid is None:
+                return ()
+            lp = psu.local_params(ws, pid)
+            if lp is None:
+                return ()
+            return tuple(sorted((c.cls, tuple(psu.modified_param_attrs(ws, c)))
+                                for c in psu.param_categories(ws, lp)))
+        first_prj = next((n for n in template.nodes.values()
+                          if n.cls == "Project"), None)
+
+        def _local_change(s) -> bool:
+            c = nc.containers[s["group"]]
+            dws, dpid = (c["ws"], c["ids"][0]) \
+                if c["ws"] is not None and c["ids"] else \
+                (template, first_prj.id if first_prj is not None else None)
+            p = s["ws"].nodes[s["ids"][0]]
+            while p is not None and p.cls != "Project":
+                p = s["ws"].nodes.get(p.parent)
+            return _local_sig(s["ws"], p.id if p else None) \
+                != _local_sig(dws, dpid)
+        # a study receiving staged local parameters has its local params
+        # changed -> its models' results go (all weather cases, user rule)
+        lp_changed = {s["group"] for s in nc.staged
+                      if s["group"] in nc.containers and _is_param(s)}
+        # a staged local weather REPLACING a same-named one in the target
+        # study's donor stales the results computed under that weather case
+        lw_stale: dict[str, set] = {}
+        for s in nc.staged:
+            if s["group"] in nc.containers \
+                    and s["ws"].nodes[s["ids"][0]].cls == "Weather":
+                c = nc.containers[s["group"]]
+                dws, dpid = (c["ws"], c["ids"][0]) \
+                    if c["ws"] is not None and c["ids"] else \
+                    (template, first_prj.id if first_prj is not None else None)
+                nm = s["ws"].nodes[s["ids"][0]].name
+                if dws is not None and dpid is not None and nm.lower() in \
+                        {x.name.lower() for x in psu.local_weathers(dws, dpid)}:
+                    lw_stale.setdefault(s["group"], set()).add(nm)
+        # a model whose SOURCE study had local weathers that don't exist at
+        # its destination (donor's locals + weathers staged into the
+        # container + staged global weathers) loses THOSE weathers' wrappers
+        # — their pointers can't resolve in the output. Adding a weather
+        # never strips; results are per calc x weather.
+        staged_gwx = {s["ws"].nodes[s["ids"][0]].name.lower() for s in nc.staged
+                      if s["group"] == "Global Weathers"}
+        staged_lwx: dict[str, set] = {}
+        for s in nc.staged:
+            if s["group"] in nc.containers \
+                    and s["ws"].nodes[s["ids"][0]].cls == "Weather":
+                staged_lwx.setdefault(s["group"], set()).add(
+                    s["ws"].nodes[s["ids"][0]].name.lower())
+
+        def _missing_wx(s) -> set:
+            p = s["ws"].nodes[s["ids"][0]]
+            while p is not None and p.cls != "Project":
+                p = s["ws"].nodes.get(p.parent)
+            src = psu.local_weathers(s["ws"], p.id) if p is not None else []
+            if not src:
+                return set()
+            c = nc.containers[s["group"]]
+            dws, dpid = (c["ws"], c["ids"][0]) \
+                if c["ws"] is not None and c["ids"] else \
+                (template, first_prj.id if first_prj is not None else None)
+            dst = {x.name.lower() for x in psu.local_weathers(dws, dpid)} \
+                if dws is not None and dpid is not None else set()
+            dst |= staged_lwx.get(s["group"], set()) | staged_gwx
+            return {x.name for x in src if x.name.lower() not in dst}
         strip = {}
         for s in nc.staged:
-            if s["group"] not in nc.containers:
+            if s["group"] not in nc.containers or _non_model(s):
                 continue
             key = (id(s["ws"]), s["ids"][0])
             labs = {lab for lab in (s.get("edits") or {}) if lab != "Note"}
             is_source = s["ws"].nodes[s["ids"][0]].cls == "Source"
-            if s.get("strip_results") or labs & disch_inputs \
-                    or (labs and is_source):
+            miss = _missing_wx(s)
+            if s.get("strip_results") or foreign_params or _local_change(s) \
+                    or s["group"] in lp_changed \
+                    or labs & disch_inputs or (labs and is_source):
                 strip[key] = True
-            elif labs or wx_stale:
-                spec = set(wx_stale)
+            elif labs or wx_stale or lw_stale.get(s["group"]) or miss:
+                spec = set(wx_stale) | lw_stale.get(s["group"], set()) | miss
                 if labs:
                     spec.add(psu.NON_DISCHARGE)
                 strip[key] = spec
@@ -2226,6 +2672,38 @@ class App(tk.Tk):
                         if s["ws"].nodes[i].cls == "DischargeResults":
                             edits.setdefault((id(s["ws"]), i), {})[
                                 "AvgReleaseDurations"] = psu.STALE
+            # clear map location: zero the Geometry Xcoords/Ycoords (the
+            # VesselNoLocation shape — arrays stay, values -> 0, state kept)
+            if s.get("clear_location"):
+                geom = psu._child(s["ws"], node.id, "Geometry")
+                if geom is not None:
+                    ge = edits.setdefault((id(s["ws"]), geom.id), {})
+                    ge["Xcoords"] = {0: 0.0}
+                    ge["Ycoords"] = {0: 0.0}
+        # granular parameter transfers: a staged category applies all its
+        # modified values, a staged single param just that one — as value
+        # edits (state 7) on the matching category of the destination global
+        # set (the staged whole set if present, else the template's own);
+        # categories match by class, the writer applies on kept and graft
+        # paths alike
+        if granular:
+            dest_ws, dest_set = (params[0], params[0].nodes[params[1]]) \
+                if params is not None else \
+                (template, next(n for n in template.nodes.values()
+                                if n.cls == "ParameterSet"
+                                and n.parent == template.root))
+            dest_cats = {c.cls: c for c in psu.param_categories(dest_ws, dest_set)}
+            for s in granular:
+                src_cat = s["ws"].nodes[s["ids"][0]]
+                dest_cat = dest_cats.get(src_cat.cls)
+                if dest_cat is None:
+                    continue
+                allowed = s.get("attrs")   # None = the whole category
+                for attr, _, _ in psu.modified_param_attrs(s["ws"], src_cat):
+                    if allowed is not None and attr not in allowed:
+                        continue
+                    edits.setdefault((id(dest_ws), dest_cat.id), {})[attr] = \
+                        float(src_cat.attrs[attr])
         if self._loading:
             return
         try:
@@ -2235,7 +2713,9 @@ class App(tk.Tk):
                                         materials, weathers, params,
                                         edits=edits, new_notes=new_notes,
                                         renames=renames, strip_results=strip,
-                                        unfreeze=unfreeze, progress=p))
+                                        unfreeze=unfreeze,
+                                        local_params=local_specs,
+                                        local_weathers=local_wx, progress=p))
         except Exception as e:   # surface it; don't take the GUI down
             self.status.config(text=f"Save failed: {e}")
             messagebox.showerror("Save New File", f"Write failed: {e}")
@@ -2317,10 +2797,38 @@ class App(tk.Tk):
                 return
             self._stage_model(ws, obj, fname, group)
             return
-        if kind == "params":
-            ok, label = nc.stage_view(ws, obj, fname, "Parameters"), obj.label
-        else:   # Weather
-            ok, label = nc.stage_node(ws, obj, fname, "Global Weathers"), obj.name
+        if kind in ("params", "params_set", "params_cat", "params_val"):
+            # destination: the drop target (drag) or the study highlighted in
+            # the New File column -> that study's LOCAL parameters; with
+            # neither, the new file's Global Parameters group
+            pgroup = (target if target in nc.containers
+                      else nc.selected_study() or "Parameters")
+        if kind in ("params", "params_set"):
+            # a whole set (global view or a study's Local Parameters) folds
+            # into the destination as its modified categories — no nested
+            # set row (user call: mirror the new file's own tree structure)
+            ps_node = ws.nodes[obj.real_id] if kind == "params" else obj
+            cats = [c for c in psu.param_categories(ws, ps_node)
+                    if psu.modified_param_attrs(ws, c)]
+            if not cats:
+                messagebox.showinfo("Copy to new file",
+                                    "No modified parameters to copy.")
+                return
+            for c in cats:
+                nc.stage_params(ws, "cat", c, fname, pgroup)
+            return
+        if kind == "params_cat":
+            ok, label = nc.stage_params(ws, "cat", obj, fname, pgroup), obj.name
+        elif kind == "params_val":
+            ok = nc.stage_params(ws, "val", obj, fname, pgroup)
+            label = obj[1]
+        else:   # Weather — same targeting as parameters: a drop target or the
+            # highlighted study makes it that study's LOCAL weather (a direct
+            # Project child on save, the Sample_LocalWeathers shape); with
+            # neither it stays a Global Weather
+            wgroup = (target if target in nc.containers
+                      else nc.selected_study() or "Global Weathers")
+            ok, label = nc.stage_node(ws, obj, fname, wgroup), obj.name
         if not ok:
             messagebox.showinfo("Copy to new file", f"{label!r} is already staged.")
 
@@ -2579,7 +3087,9 @@ class App(tk.Tk):
             tv.insert("", "end", text=lab, values=vals,
                       tags=("diff",) if len(present) > 1 else ())
         vsb = ttk.Scrollbar(win, orient="vertical", command=tv.yview)
-        tv.configure(yscrollcommand=vsb.set)
+        hsb = ttk.Scrollbar(win, orient="horizontal", command=tv.xview)
+        tv.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        hsb.pack(side="bottom", fill="x")
         tv.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         CellTip(tv)   # full text on hover when a column truncates it
@@ -2602,11 +3112,17 @@ class App(tk.Tk):
                                "drag rows to stage a New File." if k
                                else "Open a PSU to begin.")
             return
-        models = sum(1 for s in nc.staged if s["group"] in nc.containers)
+        models = sum(1 for s in nc.staged
+                     if s["group"] in nc.containers and not _non_model(s))
         mats = sum(1 for s in nc.staged if s["group"] in ("Pures", "Mixtures"))
-        wx = sum(1 for s in nc.staged if s["group"] == "Global Weathers")
+        wx = sum(1 for s in nc.staged if s["group"] == "Global Weathers"
+                 or (s["group"] in nc.containers
+                     and s["ws"].nodes[s["ids"][0]].cls == "Weather"))
+        prm = sum(1 for s in nc.staged
+                  if s["group"] == "Parameters" or _is_param(s))
         edits = sum(len(s.get("edits") or {}) for s in nc.staged)
         renames = sum(1 for s in nc.staged if s["group"] in nc.containers
+                      and not _non_model(s)
                       and s["label"] != s["ws"].nodes[s["ids"][0]].name)
         renames += sum(1 for c in nc.containers.values()
                        if c["ws"] is not None and c["ids"]
@@ -2614,6 +3130,8 @@ class App(tk.Tk):
         parts = [f"Staged: {n(models, 'model')} in "
                  f"{n(len(nc.containers), 'study', 'studies')}",
                  n(mats, 'material'), n(wx, 'weather')]
+        if prm:
+            parts.append(n(prm, 'parameter item'))
         if edits:
             parts.append(n(edits, 'edit'))
         if renames:

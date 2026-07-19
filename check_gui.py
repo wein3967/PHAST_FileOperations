@@ -20,8 +20,16 @@ don't, an edited weather strips all) plus on-demand Remove Results
 (model/study/weather), a weather rename carrying into result-wrapper names,
 force-Pure-to-Unfrozen (drops registry DataItems), the unfrozen-both material
 collision rule (App._collision — install-artifact method/property diffs don't
-duel), right-click copy targeting the selected study, the change log, and the
-status bar (staged summary, save result). Dialogs are monkeypatched; needs
+duel), right-click copy targeting the selected study, the change log, the
+status bar (staged summary, save result), CellTip truncation + the
+leave/re-hover reset, Clear/Restore Location (gating, study/Studies-level
+propagation, save round-trip, results untouched), Global/Local Parameters
+(modified-only display, whole-set fold-in, category/single-param staging
+with merge/upgrade, per-study local targeting via selection/drop, save
+round-trips, parameter-change result strips, Remove at every level, the
+merge-donor upgrade), and local weathers (grouped Local Weathers node,
+study order, global-vs-targeted copies, save round-trip, added weathers
+keep results). Dialogs are monkeypatched; needs
 the examples/Sample_*.PSU fixtures. (The extern-indexes-grafts weather-pointer
 fix is regression-tested in phast/psu.py's self-check.)"""
 import sys, os
@@ -79,7 +87,7 @@ assert len(kids) == 1 and nc.tree.item(kids[0], "text") == m.name
 st = psu.material_of(ws, m)
 if st is not None:   # linked material auto-staged
     grp = "Pures" if psu.is_pure(st) else "Mixtures"
-    labs = [nc.tree.item(c, "text").split(" (")[0] for c in nc.tree.get_children(grp)]
+    labs = [nc.tree.item(c, "text").split(" [")[0] for c in nc.tree.get_children(grp)]
     assert st.name in labs, (st.name, labs)
 # model renders like the source: Input/Discharge sections, fields inside
 nc_expand(kids[0])
@@ -376,9 +384,16 @@ assert not tipper.truncated(long_iid, "#1", tipper.text(long_iid, "#1"))
 colA.tree.delete(long_iid)
 class _Ev: x = y = x_root = y_root = 5
 # narrow column -> hover shows a tip; wide -> hover hides it
-colA.tree.column("#0", width=10)
+colA.tree.column("#0", minwidth=10, width=10)   # under the layout minwidth
 tipper._motion(_Ev())
 assert tipper.tip is not None, "tip should appear over a truncated cell"
+# leaving the tree resets the remembered cell, so re-hovering the SAME
+# cell re-shows the tip (was the "inconsistent tooltip" bug: the stale
+# cell short-circuited _motion and the tip never came back)
+tipper._hide(reset=True)     # what the <Leave>/<ButtonPress> bindings do
+assert tipper.tip is None and tipper.cell == (None, None)
+tipper._motion(_Ev())
+assert tipper.tip is not None, "tip must reappear after leave + re-hover"
 colA.tree.column("#0", width=3000)
 tipper.cell = (None, None)   # force re-evaluation of the same cell
 tipper._motion(_Ev())
@@ -1237,6 +1252,287 @@ frz_a = {"composition": {"X": 1.0}, "chemicals": {"X": {"d": ("eq", (1.0,))}},
 frz_b = {**frz_a, "methods": {"m1": "a"}}
 c2, _, _ = coll(frz_a, frz_b)
 assert c2 and any(x.startswith("method ") for x in c2), c2
+
+# --- Clear Location: toggle flag, gating, and save round-trip ---
+app.load("examples/Sample_Location.PSU")
+colL = app.columns[-1]
+vloc = next(v for v in colL.ws.by_class("Vessel") if v.name == "VesselLocation")
+vnoloc = next(v for v in colL.ws.by_class("Vessel") if v.name == "VesselNoLocation")
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_to_new(colL, str(vloc.id))
+app.copy_to_new(colL, str(vnoloc.id))
+s_loc = nc.find_staged("newstudy", vloc.name)
+s_noloc = nc.find_staged("newstudy", vnoloc.name)
+# a model with a location resolves; a zero-location one does not (gating)
+nc.tree.selection_set(s_loc["iid"]); nc._compute_ctx(s_loc["iid"])
+assert nc._location_ctx and any(x is s_loc for x in nc._location_ctx)
+nc.tree.selection_set(s_noloc["iid"]); nc._compute_ctx(s_noloc["iid"])
+assert nc._location_ctx is None, "no location -> no Clear Location"
+# study-container level: propagates to the located model, skips the zero one
+nc.tree.selection_set("newstudy"); nc._compute_ctx("newstudy")
+assert nc._location_ctx and any(x is s_loc for x in nc._location_ctx) \
+    and not any(x is s_noloc for x in nc._location_ctx)
+# top-level Studies node: same propagation across every container
+nc.tree.selection_set("Studies"); nc._compute_ctx("Studies")
+assert nc._location_ctx and any(x is s_loc for x in nc._location_ctx)
+# toggle sets the flag + marks the row; toggling again restores
+nc.tree.selection_set(s_loc["iid"]); nc._compute_ctx(s_loc["iid"])
+nc._toggle_location()
+assert s_loc.get("clear_location") and "edited" in nc.tree.item(s_loc["iid"], "tags")
+nc._compute_ctx(s_loc["iid"]); nc._toggle_location()
+assert not s_loc.get("clear_location")
+# clearing/restoring Location must NOT touch results (discharge or otherwise):
+# stage the 8-wrapper results vessel, flag clear_location on it, and confirm
+# every wrapper survives the save (the flag never sets strip_results, never
+# adds an edit label, never stales a dependent)
+app.copy_to_new(colR, str(vres.id))
+s_res = nc.find_staged("newstudy", vres.name)
+s_res["clear_location"] = True
+assert not s_res.get("strip_results"), "clear_location must not imply strip"
+assert not (s_res.get("edits") or {}), "clear_location must not add an edit"
+# save clears the location on disk (-> 0/0); the untouched one keeps its coords
+nc._compute_ctx(s_loc["iid"]); nc._toggle_location()
+gui.filedialog.asksaveasfilename = lambda **k: out_psu
+app.save_new()
+wL = psu.parse(out_psu)
+assert not psu.model_location(wL, psu.find_model(wL, vloc.name, "New Study"))[0]
+# results vessel: all 8 wrappers intact — Location changes don't strip results
+assert len(psu.result_wrappers(
+    wL, psu.find_model(wL, vres.name, "New Study"))) == 8, "results must survive"
+os.remove(out_psu)
+
+# --- Parameters: default-vs-modified visibility + local params + transfer ---
+app.load("examples/Sample_EmptyStudyGlobalParamChange.PSU")
+colP = app.columns[-1]
+expand_all_views(colP)
+prow = next(i for i, v in colP.views.items() if v.kind == "params")
+assert colP.tree.item(prow, "text") == "Global Parameters", \
+    colP.tree.item(prow, "text")            # renamed from the file's "Parameters"
+assert colP.tree.item(prow)["values"][0] == "1 modified", \
+    colP.tree.item(prow)["values"]          # awareness on the top-level row
+colP.tree.focus(prow); colP._expand(None)
+cats = {colP.tree.item(c, "text"): c for c in colP.tree.get_children(prow)}
+assert list(cats) == ["General Parameters"], \
+    list(cats)                              # default-only categories hidden
+colP.tree.focus(cats["General Parameters"]); colP._expand(None)
+prows = {colP.tree.item(c, "text"): c
+         for c in colP.tree.get_children(cats["General Parameters"])}
+assert list(prows) == ["Max Release Duration"], \
+    list(prows)                             # default fields hidden too
+mrd = prows["Max Release Duration"]
+assert str(colP.tree.item(mrd)["values"][0]) == "600"   # Tk coerces to int
+assert "input" in colP.tree.item(mrd, "tags"), "modified param renders bold"
+# a study with a local override shows its Local Parameters node (first);
+# one without (the change file's study) does not
+app.load("examples/Sample_EmptyStudyAddLocalParam.PSU")
+colPL = app.columns[-1]
+expand_all_views(colPL)
+strow = next(i for i, v in colPL.views.items() if v.kind == "study")
+colPL.tree.focus(strow); colPL._expand(None)
+skids = colPL.tree.get_children(strow)
+assert skids and colPL.tree.item(skids[0], "text") == "Local Parameters", \
+    [colPL.tree.item(k, "text") for k in skids]
+assert colPL.tree.item(skids[0])["values"][0] == "1 modified"
+strow2 = next(i for i, v in colP.views.items() if v.kind == "study")
+colP.tree.focus(strow2); colP._expand(None)
+assert all(colP.tree.item(k, "text") != "Local Parameters"
+           for k in colP.tree.get_children(strow2)), "empty local set stays hidden"
+# an all-default global set is not expandable (defaults aren't shown)
+prow_l = next(i for i, v in colPL.views.items() if v.kind == "params")
+assert colPL.tree.item(prow_l)["values"][0] == "default"
+assert not colPL.tree.get_children(prow_l), "no placeholder on an all-default set"
+
+# --- local weathers (real sample): direct Project children render under
+#     the study like Global Weathers; copies target studies like params ---
+prj_l = next(n for n in colPL.ws.nodes.values() if n.cls == "Project")
+app.load("examples/Sample_LocalWeathers.PSU")
+colLW = app.columns[-1]
+expand_all_views(colLW)
+strowW = next(i for i, v in colLW.views.items()
+              if v.kind == "study" and v.label == "Study")
+colLW.tree.focus(strowW); colLW._expand(None)
+srowsW = [colLW.tree.item(k, "text") for k in colLW.tree.get_children(strowW)]
+assert srowsW == ["Local Weathers [1]", "000-000"], \
+    srowsW   # grouped node first (bracket count), then models
+lw_node = colLW.tree.get_children(strowW)[0]
+wrow = colLW.tree.get_children(lw_node)[0]
+assert colLW.tree.item(wrow, "text") == "New Weather"
+colLW.tree.focus(wrow); colLW._expand(None)
+wlabels = [colLW.tree.item(k, "text") for k in colLW.tree.get_children(wrow)]
+assert wlabels[0] == "Wind Speed" and wlabels[-1] == "Note", wlabels
+# copy with no target/selection -> Global Weathers; with a target -> LOCAL
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+lw_id = psu.local_weathers(
+    colLW.ws, next(n for n in colLW.ws.nodes.values()
+                   if n.cls == "Project" and n.name == "Study").id)[0].id
+app.copy_to_new(colLW, str(lw_id))
+assert nc.find_staged("Global Weathers", "New Weather") is not None
+app.copy_to_new(colR, str(vres.id))            # colR template; model staged
+app.copy_to_new(colLW, str(lw_id), target="newstudy")
+s_lwx = nc.find_staged("newstudy", "New Weather")
+assert s_lwx is not None and nc.tree.parent(s_lwx["iid"]) == "LWnewstudy", \
+    "nested under the study's Local Weathers display row"
+assert nc.tree.item("LWnewstudy", "text") == "Local Weathers"
+assert nc.tree.get_children("newstudy")[0] == "LWnewstudy", \
+    "study order: Local Weathers first, then models"
+gui.filedialog.asksaveasfilename = lambda **k: out_psu
+app.save_new()
+wW = psu.parse(out_psu)
+prjW = next(n for n in wW.nodes.values()
+            if n.cls == "Project" and n.name == "New Study")
+assert [x.name for x in psu.local_weathers(wW, prjW.id)] == ["New Weather"]
+wfW = next(n for n in wW.nodes.values()
+           if n.cls == "WeatherFolder" and n.parent == wW.root)
+assert "New Weather" in [wW.nodes[c].name for c in wW.child_ids(wfW.id)], \
+    "the untargeted copy lands in the global folder"
+# ADDING a local weather doesn't invalidate existing results (per-weather
+# results model; only a same-name replacement would per-weather strip)
+assert len(psu.result_wrappers(
+    wW, psu.find_model(wW, vres.name, "New Study"))) == 8
+os.remove(out_psu)
+# transfer: stage a results-carrying model (template ws) + foreign Parameters;
+# save replaces the global set AND strips the model's stale results
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_to_new(colR, str(vres.id))            # first -> colR.ws is template
+app.copy_to_new(colP, prow)
+# the whole-set copy folds into its modified categories — no nested set row
+assert nc.find_staged("Parameters", "Global Parameters") is None
+s_fold = nc.find_staged("Parameters", "General Parameters")
+assert s_fold is not None and s_fold.get("attrs") is None
+gui.filedialog.asksaveasfilename = lambda **k: out_psu
+app.save_new()
+wP = psu.parse(out_psu)
+gsetP = next(n for n in wP.nodes.values()
+             if n.cls == "ParameterSet" and n.parent == wP.root)
+genP = next(c for c in psu.param_categories(wP, gsetP)
+            if c.name == "General Parameters")
+rowsP = {f.label: f for f in psu.param_rows(wP, genP)}
+assert rowsP["Max Release Duration"].value == "600", "foreign params transferred"
+assert psu.result_wrappers(wP, psu.find_model(wP, vres.name, "New Study")) == [], \
+    "results computed under the replaced Parameters must be stripped"
+os.remove(out_psu)
+
+# --- merging same-named studies keeps the local-params donor (was silently
+#     dropping the second study's Local Parameters) ---
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+sP = next(i for i, v in colP.views.items() if v.kind == "study")   # no locals
+app.copy_to_new(colP, sP)
+app.copy_to_new(colPL, strow)          # same name "Study", HAS local params
+cidM = next(iter(nc.containers))
+assert nc.containers[cidM]["ws"] is colPL.ws, "donor must upgrade on merge"
+# a model landing in that container: its source study has no local params,
+# the donor's do differ -> local change -> its results must strip
+app.copy_to_new(colR, str(vres.id), target=cidM)
+gui.filedialog.asksaveasfilename = lambda **k: out_psu
+app.save_new()
+wM = psu.parse(out_psu)
+prjM = next(n for n in wM.nodes.values() if n.cls == "Project")
+lpM = psu.local_params(wM, prjM.id)
+assert lpM is not None and \
+    [c.name for c in psu.param_categories(wM, lpM)] == ["Flammable Parameters"]
+vM = psu.find_model(wM, vres.name, prjM.name)
+assert vM is not None and psu.result_wrappers(wM, vM) == [], \
+    "local params changed for the model's study -> results stripped"
+os.remove(out_psu)
+
+# --- granular parameter staging: category, single param, local-set source ---
+kc = colP.copy_key(cats["General Parameters"])
+assert kc and kc[0] == "params_cat", kc
+kv = colP.copy_key(mrd)
+assert kv and kv[0] == "params_val" and kv[1][1] == "MaxReleaseDuration", kv
+lp_id = psu.local_params(colPL.ws, prj_l.id).id
+klp = colPL.copy_key(str(lp_id))
+assert klp and klp[0] == "params_set", klp
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_to_new(colR, str(vres.id))            # colR = template (majority)
+app.copy_to_new(colP, mrd)                     # single foreign param
+# staged tree mirrors the source structure: category row -> the field row
+s_pv = nc.find_staged("Parameters", "General Parameters")
+assert s_pv is not None and s_pv["attrs"] == {"MaxReleaseDuration"}
+nc.tree.focus(s_pv["iid"]); nc._expand(None)
+pv_kids = [nc.tree.item(k, "text") for k in nc.tree.get_children(s_pv["iid"])]
+assert pv_kids == ["Max Release Duration"], pv_kids
+# a second copy of the same param dedups; the whole category upgrades it
+assert not app.newcol.stage_params(colP.ws, "val",
+                                   colP.copy_key(mrd)[1], "x")
+app.copy_to_new(colP, cats["General Parameters"])
+assert s_pv.get("attrs") is None, "whole-category copy upgrades the subset"
+app.copy_to_new(colPL, str(lp_id))             # local set -> its category
+assert nc.find_staged("Parameters", "Flammable Parameters") is not None
+app.save_new()
+wG = psu.parse(out_psu)
+gsetG = next(n for n in wG.nodes.values()
+             if n.cls == "ParameterSet" and n.parent == wG.root)
+gcats = {c.cls: c for c in psu.param_categories(wG, gsetG)}
+rG = {f.label: f for f in psu.param_rows(wG, gcats["GeneralRefData"])}
+assert rG["Max Release Duration"] == \
+    ("Max Release Duration", "600", "input"), rG["Max Release Duration"]
+rF = {f.label: f for f in psu.param_rows(wG, gcats["FlammableMassRefData"])}
+assert rF["LFL Frac To Finish"] == \
+    ("LFL Frac To Finish", "0.4", "input"), rF["LFL Frac To Finish"]
+assert psu.result_wrappers(wG, psu.find_model(wG, vres.name, "New Study")) == [], \
+    "a parameter-value change must strip staged models' results"
+os.remove(out_psu)
+
+# --- per-study LOCAL parameter targeting: right-click targets the selected
+#     study; drag target wins; the category lands as that study's Local
+#     Parameters on save and strips its models' results ---
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+expand_all_views(colR)
+srowR = next(i for i, v in colR.views.items() if v.kind == "study")
+app.copy_to_new(colR, srowR)                   # colR study (kept path) + vres
+cid_R = next(iter(nc.containers))
+nc.tree.selection_set(cid_R)                   # highlighted study ->
+app.copy_to_new(colP, mrd)                     # right-click copy goes LOCAL
+s_lp = nc.find_staged(cid_R, "General Parameters")
+assert s_lp is not None and s_lp["attrs"] == {"MaxReleaseDuration"}
+assert nc.tree.parent(s_lp["iid"]) == f"LP{cid_R}", "nested under Local Parameters"
+assert nc.tree.item(f"LP{cid_R}", "text") == "Local Parameters"
+# a second study via explicit target (the drag path): local Flammable there
+sid_O = nc.add_empty_study("Other")
+lcat_id = psu.param_categories(colPL.ws,
+                               psu.local_params(colPL.ws, prj_l.id))[0].id
+app.copy_to_new(colPL, str(lcat_id), target=sid_O)
+assert nc.find_staged(sid_O, "Flammable Parameters") is not None
+gui.filedialog.asksaveasfilename = lambda **k: out_psu
+app.save_new()
+wL2 = psu.parse(out_psu)
+prjs = {n.name: n for n in wL2.nodes.values() if n.cls == "Project"}
+lS = psu.param_categories(wL2, psu.local_params(wL2, prjs["Study"].id))
+assert [c.name for c in lS] == ["General Parameters"], lS
+assert {f.label: f for f in psu.param_rows(wL2, lS[0])}["Max Release Duration"] \
+    == ("Max Release Duration", "600", "input")
+lO = psu.param_categories(wL2, psu.local_params(wL2, prjs["Other"].id))
+assert [c.name for c in lO] == ["Flammable Parameters"], lO
+assert {f.label: f for f in psu.param_rows(wL2, lO[0])}["LFL Frac To Finish"] \
+    == ("LFL Frac To Finish", "0.4", "input")
+assert psu.result_wrappers(wL2, psu.find_model(wL2, vres.name, "Study")) == [], \
+    "local params changed for the study -> its models' results stripped"
+os.remove(out_psu)
+
+# --- Remove at any parameter-tree level: field row, LP display row, and
+#     the Global Parameters group row ---
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_to_new(colP, mrd)                     # global: General/{MRD}
+s_g = nc.find_staged("Parameters", "General Parameters")
+nc.tree.focus(s_g["iid"]); nc._expand(None)
+frow = nc.tree.get_children(s_g["iid"])[0]     # the Max Release Duration row
+assert nc._param_rm(frow) is not None and nc._param_rm("Parameters") is not None
+nc.tree.selection_set(frow); nc.tree.focus(frow); nc._remove()
+assert nc.find_staged("Parameters", "General Parameters") is None, \
+    "removing the only staged attr removes the category item"
+# subset shrink: whole category staged (1 attr here) plus a local one
+app.copy_to_new(colP, cats["General Parameters"])
+sid_rm = nc.add_empty_study("RmStudy")
+app.copy_to_new(colPL, str(lcat_id), target=sid_rm)
+lp_row_rm = f"LP{sid_rm}"
+assert nc._param_rm(lp_row_rm) is not None
+nc.tree.selection_set(lp_row_rm); nc.tree.focus(lp_row_rm); nc._remove()
+assert nc.find_staged(sid_rm, "Flammable Parameters") is None \
+    and not nc.tree.exists(lp_row_rm), "LP row removes its items and itself"
+nc.tree.selection_set("Parameters"); nc.tree.focus("Parameters"); nc._remove()
+assert not [s for s in nc.staged if s["group"] == "Parameters"], \
+    "group-row Remove clears all staged global param items"
 
 # --- units change re-renders staged sections without error ---
 app.units_name.set(list(psu.UNIT_SYSTEMS)[-1]); app._on_units(None)
