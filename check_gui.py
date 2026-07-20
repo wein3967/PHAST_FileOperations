@@ -27,9 +27,16 @@ propagation, save round-trip, results untouched), Global/Local Parameters
 (modified-only display, whole-set fold-in, category/single-param staging
 with merge/upgrade, per-study local targeting via selection/drop, save
 round-trips, parameter-change result strips, Remove at every level, the
-merge-donor upgrade), and local weathers (grouped Local Weathers node,
+merge-donor upgrade), local weathers (grouped Local Weathers node,
 study order, global-vs-targeted copies, save round-trip, added weathers
-keep results). Dialogs are monkeypatched; needs
+keep results), the results State column (glyphs + display order,
+source-column state, the New File post-save preview via strip_plan, study
+aggregation, the half-circle weather hover tip), the effective-locals strip
+comparison (hand-assembled local params keep results), Copy with
+dependencies / Retrieve Dependencies (missing-deps gating, weather-clash
+duel both ways), the Source ▼-from-segment-input rule, and the Copy Study
+clone fixes (clear_location flag, local param/weather nesting + attr
+subsets). Dialogs are monkeypatched; needs
 the examples/Sample_*.PSU fixtures. (The extern-indexes-grafts weather-pointer
 fix is regression-tested in phast/psu.py's self-check.)"""
 import sys, os
@@ -372,15 +379,16 @@ assert nc.find_staged(cont, "Bund") is None and not nc.tree.exists(cont)
 # --- CellTip: cell text retrieval + truncation detection ---
 tipper = colA.celltip
 root_iid = colA.tree.get_children("")[0]
+# display #1 = State (empty on a group row), #2 = Type = values[0]
 assert tipper.text(root_iid, "#0") == colA.tree.item(root_iid, "text")
-assert tipper.text(root_iid, "#1") == str(colA.tree.item(root_iid, "values")[0])
+assert tipper.text(root_iid, "#2") == str(colA.tree.item(root_iid, "values")[0])
 long_iid = colA.tree.insert("", "end", text="X" * 200, values=("Y" * 200,))
 colA.tree.column("#0", width=40)
 colA.tree.column("cls", width=40)
 assert tipper.truncated(long_iid, "#0", tipper.text(long_iid, "#0"))
-assert tipper.truncated(long_iid, "#1", tipper.text(long_iid, "#1"))
+assert tipper.truncated(long_iid, "#2", tipper.text(long_iid, "#2"))
 colA.tree.column("cls", width=3000)
-assert not tipper.truncated(long_iid, "#1", tipper.text(long_iid, "#1"))
+assert not tipper.truncated(long_iid, "#2", tipper.text(long_iid, "#2"))
 colA.tree.delete(long_iid)
 class _Ev: x = y = x_root = y_root = 5
 # narrow column -> hover shows a tip; wide -> hover hides it
@@ -401,9 +409,9 @@ assert tipper.tip is None, "tip should hide when the cell fits"
 # headings: truncation detection against the heading font
 colA.tree.heading("cls", text="A very long column heading indeed")
 colA.tree.column("cls", width=30)
-assert tipper.truncated("", "#1", "A very long column heading indeed", heading=True)
+assert tipper.truncated("", "#2", "A very long column heading indeed", heading=True)
 colA.tree.column("cls", width=3000)
-assert not tipper.truncated("", "#1", "A very long column heading indeed", heading=True)
+assert not tipper.truncated("", "#2", "A very long column heading indeed", heading=True)
 colA.tree.heading("cls", text="Type")
 
 # --- save the New File (write_psu) and reparse it ---
@@ -855,6 +863,40 @@ assert len(psu.result_wrappers(colR.ws, vres)) == 8
 app.close_new(app.newcol); app.new_file(); nc = app.newcol
 app.copy_to_new(colR, str(vres.id))
 s_res = nc.find_staged("newstudy", vres.name)
+
+# --- results icons: state helpers + source-column rows + staged preview ---
+assert gui._circle_state(set(), {"A"}) == "empty"
+assert gui._circle_state({"A"}, {"A", "B"}) == "half"
+assert gui._circle_state({"A", "B"}, {"A", "B"}) == "full"
+assert gui._agg_results([(True, "full", {"A"}), (False, "empty", set())]) \
+    == (True, "half", {"A"})
+expand_all_views(colR)
+st_res = next(i for i, v in colR.views.items() if v.kind == "study")
+colR.tree.focus(st_res); colR._expand(None)   # inserts the model rows
+exp_d, exp_wx = psu.results_summary(colR.ws, vres)
+exp_c = gui._circle_state(exp_wx, psu.model_weather_names(colR.ws, vres))
+assert exp_d and exp_wx, "run+saved sample has discharge + weather results"
+_state = lambda t, i: t.set(i, "state")
+assert _state(colR.tree, str(vres.id)) == \
+    f"{gui._TRI[exp_d]} {gui._CIRC[exp_c]}", "source model row glyphs"
+assert _state(colR.tree, st_res), "source study row aggregates glyphs"
+# the source Discharge row carries its own ▼ (model expanded above)
+colR.tree.focus(str(vres.id)); colR._expand(None)
+assert _state(colR.tree, f"DG{vres.id}") == "▼", "source Discharge glyph"
+# the staged copy's circle is open: its weather case hasn't been copied
+# over, so the weather-dependent results are unusable in the output (user
+# call 2026-07-19). The ▼ stays solid — discharge results are
+# weather-INdependent (the NON_DISCHARGE rule), only a strip hollows it.
+assert s_res["_res"] == (True, "empty"), s_res.get("_res")
+assert _state(nc.tree, "newstudy") == "▼ ○", "container aggregate"
+nc_expand(s_res["iid"])   # staged sections; Discharge row previews post-save
+_k_res = s_res["iid"].partition("|")[0]
+assert _state(nc.tree, f"{_k_res}|DG{vres.id}") == "▼", \
+    "staged Discharge glyph solid even without the weather"
+# the State column displays first (between Name and Type) on every tree
+assert colR.tree.column("#1", "id") == "state"
+assert nc.tree.column("#1", "id") == "state" \
+    and nc.tree.column("#2", "id") == "cls"
 out_psu = os.path.join(os.environ.get("TEMP", "."), "smoke_results.PSU")
 gui.filedialog.asksaveasfilename = lambda **k: out_psu
 infos2 = []
@@ -871,6 +913,7 @@ app.save_new()
 w8 = psu.parse(out_psu)
 assert len(psu.result_wrappers(
     w8, psu.find_model(w8, vres.name, "New Study"))) == 8
+assert s_res["_res"] == (True, "empty"), "circle still open: weather missing"
 # an input edit -> stripped (and reported), the edit itself still applied
 nc._set_edit(s_res, "Pressure", psu.edit_to_si("7", "pressure", nc.units))
 app.save_new()
@@ -881,22 +924,169 @@ assert "removed from 1 model" in infos2[-1], infos2[-1]
 d8 = next(w8.nodes[c] for c in w8.child_ids(v8.id)
           if w8.nodes[c].cls == "Discharge")
 assert abs(float(d8.attrs["Pressure"]) - 7e5) < 1e-6
+assert s_res["_res"] == (False, "empty"), "a P edit previews the full strip"
 # an edited weather stales EVERY staged model's results
 nc._clear_edit(s_res, "Pressure")   # only the Note edit remains
 wres = next(x for x in colR.ws.by_class("Weather")
             if colR.ws.nodes[x.parent].cls == "WeatherFolder")
 nc.stage_node(colR.ws, wres, "Sample_SavedResults.PSU", "Global Weathers")
 s_wxr = nc.staged[-1]
+# the weather case is now at the destination -> the glyphs fill in (the
+# sample's single case covers everything), incl. the staged Discharge row
+assert s_res["_res"] == (exp_d, exp_c), s_res.get("_res")
+assert _state(nc.tree, f"{_k_res}|DG{vres.id}") == "▼"
 app.save_new()
 w8 = psu.parse(out_psu)   # weather staged but unedited -> results survive
 assert len(psu.result_wrappers(
     w8, psu.find_model(w8, vres.name, "New Study"))) == 8
+assert s_res["_res"] == (exp_d, exp_c), "an unedited weather strips nothing"
 nc._set_edit(s_wxr, "Wind Speed", psu.edit_to_si("9", "wind", nc.units))
 app.save_new()
 w8 = psu.parse(out_psu)
 assert psu.result_wrappers(
     w8, psu.find_model(w8, vres.name, "New Study")) == []
+assert s_res["_res"] == (False, "empty"), \
+    "the edited weather's per-case strip covers every wrapper here"
+# half-circle hover: the tip lists covered weathers, served on the State
+# cell only (display column #1)
+nc._set_res_state(s_res["iid"], True, "half", {"B", "A"}, kept=True)
+assert nc.tree.set(s_res["iid"], "state") == "▼ ◐"
+assert nc._icon_tips[s_res["iid"]] == "Weather results kept: A, B"
+assert nc.celltip.extra(s_res["iid"], "#1") == "Weather results kept: A, B"
+assert nc.celltip.extra(s_res["iid"], "#0") is None
+assert nc.celltip.extra(s_res["iid"], "#2") is None
+nc._refresh_icons()   # restore the computed state; non-half clears the tip
+assert s_res["iid"] not in nc._icon_tips
 os.remove(out_psu)
+
+# --- effective-locals comparison (2026-07-19): hand-assembling the source
+# study's local params at the destination keeps the model's results ---
+wF = psu.parse("examples/Sample_SavedResults.PSU")
+prjF = next(n for n in wF.nodes.values() if n.cls == "Project")
+lpF = psu.local_params(wF, prjF.id)
+gsetF = next(n for n in wF.nodes.values() if n.cls == "ParameterSet"
+             and n.parent == wF.root)
+catF = psu.param_categories(wF, gsetF)[0]
+# fabricate a study-local override in memory: move a global category under
+# the study's Local Parameters and mark one scalar user-modified
+wF.children[gsetF.id].remove(catF.id)
+wF.children.setdefault(lpF.id, []).append(catF.id)
+catF.parent = lpF.id
+attrF = next(a for a in catF.attrs if a not in psu.PARAM_INTERNAL)
+catF.aflags[attrF] = "7"
+vF = next(n for n in wF.nodes.values() if n.cls == "Vessel")
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+stviewA = next(v for v in colA.views.values() if v.kind == "study")
+cidF = nc.add_study(colA.ws, stviewA, "A.PSU")   # donor: no local params
+nc.stage_node(wF, vF, "F.PSU", cidF)
+sF = nc.find_staged(cidF, vF.name)
+plan = nc.strip_plan(nc.template_ws())
+assert plan.get(id(sF)) is True, "source-study locals missing at the dest"
+assert sF["_res"] == (False, "empty")
+assert nc.stage_params(wF, "cat", catF, "F.PSU", group=cidF)
+plan = nc.strip_plan(nc.template_ws())
+assert id(sF) not in plan, "hand-assembled matching locals keep results"
+assert sF["_res"] == (True, "empty"), "kept (circle waits on the weather)"
+# an EXTRA staged category makes the effective content differ again
+cat2 = psu.param_categories(wF, gsetF)[0]
+attr2 = next(a for a in cat2.attrs if a not in psu.PARAM_INTERNAL)
+cat2.aflags[attr2] = "7"
+assert nc.stage_params(wF, "cat", cat2, "F.PSU", group=cidF)
+assert nc.strip_plan(nc.template_ws()).get(id(sF)) is True, \
+    "extra local category at the destination differs -> strip again"
+
+# --- Copy with dependencies / Retrieve Dependencies (2026-07-19) ---
+# Retrieve: plain copy leaves the circle open (weather missing) and lists
+# the missing dependencies; retrieving stages them and fills the glyphs
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_to_new(colR, str(vres.id))
+sD = nc.find_staged("newstudy", vres.name)
+assert sD["_res"] == (True, "empty")
+nc._compute_ctx(sD["iid"])
+assert nc._deps_ctx == [sD], "missing weather -> Retrieve enabled"
+app.retrieve_deps([sD])
+assert sD["_res"] == (exp_d, exp_c), sD.get("_res")
+assert {x["label"] for x in nc.staged
+        if x["group"] == "Global Weathers"} == exp_wx
+nc._compute_ctx(sD["iid"])
+assert nc._deps_ctx is None, "nothing missing after retrieval"
+
+# Copy with dependencies = copy + retrieve in one action
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_with_deps(colR, str(vres.id))
+sD = nc.find_staged("newstudy", vres.name)
+assert sD["_res"] == (exp_d, exp_c)
+assert {x["label"] for x in nc.staged
+        if x["group"] == "Global Weathers"} == exp_wx
+
+# weather clash: a same-named weather with DIFFERENT content staged from
+# another source opens the pick-a-winner duel (Keep staged / Use new)
+wDup = psu.parse("examples/Sample_SavedResults.PSU")
+wxD = next(x for x in wDup.by_class("Weather")
+           if wDup.nodes[x.parent].cls == "WeatherFolder")
+wxD.attrs["WindSpeed"] = "99.0"     # make the curated fields differ
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+nc.stage_node(wDup, wxD, "Dup.PSU", "Global Weathers")
+app._show_compare = lambda t, l, pf, pick=None: 0 if pick else None
+app.copy_with_deps(colR, str(vres.id))
+sw = nc.find_staged("Global Weathers", wxD.name)
+assert sw["ws"] is wDup, "Keep staged: the rival weather stays"
+sD = nc.find_staged("newstudy", vres.name)
+assert sD["_res"] == (exp_d, exp_c), "present by name either way"
+nc._compute_ctx(sD["iid"])
+assert nc._deps_ctx == [sD], "content clash keeps Retrieve available"
+app._show_compare = lambda t, l, pf, pick=None: 1 if pick else None
+app.retrieve_deps([sD])
+sw = nc.find_staged("Global Weathers", wxD.name)
+assert sw["ws"] is colR.ws, "Use new: the model's own weather replaces it"
+nc._compute_ctx(sD["iid"])
+assert nc._deps_ctx is None
+app._show_compare = default_sc
+
+# --- a Source's ▼ reflects its Dispersion segment INPUT, not the
+# (Vessel-only) DischargeResults wrappers (user report 2026-07-19: every
+# Source showed ▽ despite discharge data being present) ---
+app.load("examples/Sample_Source.PSU")
+colS = app.columns[-1]
+srcn = colS.ws.by_class("Source")[0]
+assert psu.source_segments(colS.ws, srcn), "fixture has segment data"
+expand_all_views(colS)
+stS = next(i for i, v in colS.views.items() if v.kind == "study")
+colS.tree.focus(stS); colS._expand(None)          # model rows
+assert colS.tree.set(str(srcn.id), "state").startswith("▼")
+assert colS.tree.set(stS, "state").startswith("▼")  # study aggregate too
+colS.tree.focus(str(srcn.id)); colS._expand(None)   # section rows
+assert colS.tree.set(f"DG{srcn.id}", "state") == "▼"
+# staged: the segment input survives even a full result strip
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+app.copy_to_new(colS, str(srcn.id))
+sS = nc.find_staged("newstudy", srcn.name)
+assert sS["_res"][0] is True
+nc._set_edit(sS, "Height", 5.0)   # any non-Note Source edit -> full strip
+assert sS["_res"][0] is True, "Dispersion input persists through a strip"
+app.close_column(colS)
+
+# --- Copy Study fixes (2026-07-19): clear_location travels, and staged
+# local params (attr subset) / local weathers clone with proper nesting ---
+app.close_new(app.newcol); app.new_file(); nc = app.newcol
+cidC = nc.add_empty_study("Gamma")
+app.copy_to_new(colR, str(vres.id), target=cidC)
+sC = nc.find_staged(cidC, vres.name)
+sC["clear_location"] = True
+assert nc.stage_params(wF, "val", (catF, attrF), "F.PSU", group=cidC)
+nc.stage_node(colR.ws, wres, "R.PSU", cidC)     # a local weather
+new_cid = nc.copy_study(cidC, "Gamma2")
+assert new_cid is not None
+cM = nc.find_staged(new_cid, vres.name)
+assert cM is not None and cM.get("clear_location") is True, \
+    "Clear Location flag travels with Copy Study"
+cP = nc.find_staged(new_cid, catF.name)
+assert cP is not None and cP.get("attrs") == {attrF}, "attr subset kept"
+assert nc.tree.parent(cP["iid"]) == f"LP{new_cid}", \
+    "cloned local param nests under the Local Parameters row"
+cW = nc.find_staged(new_cid, wres.name)
+assert cW is not None and nc.tree.parent(cW["iid"]) == f"LW{new_cid}", \
+    "cloned local weather nests under the Local Weathers row"
 
 # === revisions: Add Study, Delete, F2->Edit, study/multi bulk, common value,
 #     Remove Results (model/study/weather), change log ===

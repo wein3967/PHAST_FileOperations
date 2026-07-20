@@ -29,6 +29,15 @@ carrying their hidden references along.
 > Local-Parameters-style staging/targeting) — see the "Parameters" and
 > "Local weathers" sections. Item counts read **[n]**; a study lists
 > Local Weathers, Local Parameters, then models A-Z.
+> **2026-07-19 additions (PHAST-validated same day)**: a **results State
+> column** (▼/▽ discharge + ●/◐/○ weather-coverage glyphs on model/study
+> rows and the Discharge row; the New File column previews what a save
+> keeps, counting only weather cases present at the destination), **Copy
+> with dependencies / Retrieve Dependencies** (auto-stage the weather
+> cases + source-study local params a model's results need, with a
+> weather-clash duel), and the **effective-locals strip refinement**
+> (hand-assembled local params keep results) — see "Results State
+> column", "Copy with dependencies", and the Parameters strip rules.
 > Writer fixes (2026-07-11–12): staged
 > weather pointers resolve regardless of copy order, and two donor-less
 > studies keep distinct node ids. See [`HANDOFF.md`](HANDOFF.md) for
@@ -278,9 +287,11 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
 - [x] **Copy Study / double-click / Revert to Source** (2026-07-12,
       **user-confirmed working**):
       right-click a staged **study container** → **"Copy Study"** clones it
-      and all its models (edits, renames, and result/unfreeze flags travel)
-      into a new container, prompting for a unique name (default
-      `<name> (copy)`). **Double-clicking** a row opens **Edit** if it's an
+      and everything staged in it — models AND staged local parameter
+      categories (attr subsets kept) and local weathers, nested under their
+      display rows (fixed 2026-07-19; edits, renames, and every flag incl.
+      result/unfreeze/**Clear Location** travel) — into a new container,
+      prompting for a unique name (default `<name> (copy)`). **Double-clicking** a row opens **Edit** if it's an
       editable field, else **Rename** if renameable (the inverse preference
       of F2, which favors Rename); on any other row it falls through to the
       normal expand/collapse. **"Revert to Source"** appears on any changed
@@ -352,6 +363,61 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       merge-donor fix, and per-study **local weathers** with full
       Local-Parameters-style behavior — see the "Parameters (global +
       study-local)" and "Local weathers" sections for the complete rules.
+- [x] **Results State column** (2026-07-19): every tree has a **State**
+      column between Name and Type; Vessel/Source rows and Study rows show
+      two glyphs — **▼**/**▽** for discharge results (present / none) and
+      **●**/**◐**/**○** for weather-results coverage (every applicable
+      weather case — global + the study's local weathers — has results /
+      some — hovering the cell lists the covered weathers / none). Loaded
+      (read-only) files show what IS saved; the **New File column shows what
+      a save WOULD keep** — the strip rules applied live, refreshed on every
+      stage/edit/flag change. A model's **Discharge** section row carries
+      its own ▼/▽. **The ▼ means different things per model type**: a
+      Vessel's discharge data is a computed result (the `DischargeResults`
+      wrappers), but a **Source's** Discharge section is its own
+      `Dispersion` segment **input** — always present, travels verbatim,
+      never touched by result strips — so a Source's ▼ reflects the
+      segment data (fixed 2026-07-19; Sources previously showed ▽ despite
+      data). **In the New File column a weather-dependent result only
+      counts if its weather case will exist in the output** (staged Global
+      Weathers, weathers staged into the study, and the destination study's
+      own local weathers): copying a model without its weather shows an
+      open circle — those results travel but their case is missing, so they
+      are unusable — and it fills in the moment the weather is copied over.
+      The **▼ ignores weather presence**: discharge results are
+      weather-independent (the calc depends only on P/T/inventory/Leak
+      Size — the NON_DISCHARGE rule, pinned 2026-07-11), so only a strip
+      hollows it. The strip logic moved from `save_new` into
+      `NewFileColumn.strip_plan()` so the preview and the writer share one
+      implementation (`psu.results_summary()` applies a strip spec with the
+      same predicate `write_psu` drops wrappers with). Study rows aggregate
+      their models: ▼ if **any** model has discharge results; ● only when
+      **every** model is complete, ○ when none has weather results, else ◐.
+      (Text glyphs, so they take the row's text color — a colored-icon
+      variant was built first but a Treeview can only render images in the
+      Name column, and the column placement won; the fill state carries the
+      same information. The `state` data column is stored last so positional
+      `values=` tuples keep their meaning; `displaycolumns` shows it first.)
+- [x] **Copy with dependencies / Retrieve Dependencies** (2026-07-19):
+      right-click a Vessel/Source **with saved results** in a loaded file →
+      **"Copy with dependencies"** copies it normally (material, study
+      targeting, name-clash duels) and then stages what its results need:
+      the **global weather cases** its wrappers were computed under, any
+      **source-study local weathers** (into the container), and the source
+      study's **local parameter categories** when the destination's
+      effective locals differ. **Global Parameters are deliberately not
+      copied** — the template supplies the global set, and copying a
+      foreign one would strip every staged model. Right-click a staged
+      Vessel/Source (or its study) in the New File column →
+      **"Retrieve Dependencies"** runs the same retrieval for
+      already-staged models (enabled only when something is missing). A
+      needed weather whose **name** is already staged **from another file
+      with different content** opens the **weather duel** (curated-field
+      compare, Keep staged / Use new — identical content dedups silently).
+      The glyphs fill in as dependencies land; retrieval is driven by
+      `NewFileColumn.missing_deps()`, which reuses the glyphs'
+      `_dest_weathers`/`_eff_sig` logic so the menu, the icons, and the
+      strip plan can't disagree.
 - [ ] **Import-and-rename** a material (fresh unique name + `guidHandle`;
       PHAST enforces unique material names) — see [`HANDOFF.md`](HANDOFF.md).
       (Merging into an existing file is achievable today: load both files,
@@ -519,14 +585,23 @@ default vs. modified vs. local**, plus transfer — no editing.
   2026-07-18** — a combined save (vessel in two studies, a local category
   targeted at one, plus a foreign global set) opened with the study-local
   parameter and the modified global value both correct.
-- **Result stripping on parameter change** (user rule): **any** parameter
-  change invalidates the affected models' results, removed for **all**
-  weather cases — a foreign whole set or any foreign category/param item
-  destined for the global set strips every staged model; a study
-  **receiving staged local parameters** has its models stripped; and a
-  model landing in a study container whose donor's **local**-parameter
-  content differs from the model's own source study is stripped too (same
-  study → same locals → results kept).
+- **Result stripping on parameter change** (user rule; local-parameter
+  part refined 2026-07-19): a **global** parameter change invalidates every
+  staged model's results, removed for **all** weather cases — a foreign
+  whole set or any foreign category/param item destined for the global set
+  strips every staged model. For **local** parameters, a model keeps its
+  results exactly when the destination study's **effective** local content
+  equals its source study's: effective = the container donor study's
+  categories **overlaid with the categories staged into that container**
+  (a staged category replaces the same-class donor one; an attr subset
+  reverts the category's other modified attrs — the writer's own
+  semantics). Same study → same locals → kept; a mismatch full-strips; and
+  **hand-assembling the source study's locals at the destination counts**
+  — e.g. copying a vessel from a study with a local override into New
+  Study strips, until that study's local category is staged **into the
+  container** (targeted at it — a copy to the global Parameters group
+  doesn't change study locals), which restores the match and keeps the
+  results.
 - **Same-named study merge keeps local scaffolding** (bug fixed 2026-07-18):
   merging a copied study into an existing same-named container now
   **upgrades the container's donor** to the study that carries Local
