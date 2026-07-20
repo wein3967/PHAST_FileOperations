@@ -77,6 +77,47 @@ def _agg_results(per_model: list) -> tuple[bool, str, set]:
     wx = set().union(*(w for _, _, w in per_model))
     return tri, circ, wx
 
+# --- results state glyphs (Vessel/Source + Study rows, "State" column) ------
+# ▼ = discharge results present, ▽ = none; ● / ◐ / ○ = weather-results
+# coverage (all / some / none of the applicable weather cases). Shown in a
+# dedicated State column between Name and Type (user call 2026-07-19). Text
+# glyphs render in the row's text color — a Treeview cell can't be colored
+# individually, so the earlier blue/orange/red PhotoImage icons were traded
+# for the column placement (the fill state carries the same information).
+# In a loaded file they show what IS saved; in the New File column they show
+# what a save WOULD keep (post strip rules).
+_TRI = {True: "▼", False: "▽"}
+_CIRC = {"full": "●", "half": "◐", "empty": "○"}
+
+
+def _has_disch(ws, node, wrapped: bool) -> bool:
+    """The ▼ state. A Vessel's discharge data is a computed RESULT (the
+    DischargeResults wrappers — `wrapped`); a Source's Discharge section is
+    its own Dispersion segment INPUT — always present, travels verbatim,
+    and result strips never touch it — so its glyph reflects the segment
+    data (user report 2026-07-19: Sources showed ▽ despite data)."""
+    return bool(psu.source_segments(ws, node)) if node.cls == "Source" \
+        else wrapped
+
+
+def _circle_state(wx: set, applicable: set) -> str:
+    """full = every applicable weather case covered, empty = none, else half."""
+    if not wx:
+        return "empty"
+    return "full" if wx >= applicable else "half"
+
+
+def _agg_results(per_model: list) -> tuple[bool, str, set]:
+    """Aggregate (disch, circle state, weather set) rows onto a Study row:
+    ▼ solid when ANY model has discharge results; circle full only when
+    EVERY model is full, empty when every model is empty, else half."""
+    tri = any(d for d, _, _ in per_model)
+    states = [c for _, c, _ in per_model]
+    circ = ("full" if all(c == "full" for c in states) else
+            "empty" if all(c == "empty" for c in states) else "half")
+    wx = set().union(*(w for _, _, w in per_model))
+    return tri, circ, wx
+
 
 def _is_param(s: dict) -> bool:
     """A staged parameter item (category/param subset) — its root node is a

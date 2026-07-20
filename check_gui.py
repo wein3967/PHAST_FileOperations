@@ -956,16 +956,33 @@ s_wxr = nc.staged[-1]
 # sample's single case covers everything), incl. the staged Discharge row
 assert s_res["_res"] == (exp_d, exp_c), s_res.get("_res")
 assert _state(nc.tree, f"{_k_res}|DG{vres.id}") == "▼"
+# the weather case is now at the destination -> the glyphs fill in (the
+# sample's single case covers everything), incl. the staged Discharge row
+assert s_res["_res"] == (exp_d, exp_c), s_res.get("_res")
+assert _state(nc.tree, f"{_k_res}|DG{vres.id}") == "▼"
 app.save_new()
 w8 = psu.parse(out_psu)   # weather staged but unedited -> results survive
 assert len(psu.result_wrappers(
     w8, psu.find_model(w8, vres.name, "New Study"))) == 8
+assert s_res["_res"] == (exp_d, exp_c), "an unedited weather strips nothing"
 assert s_res["_res"] == (exp_d, exp_c), "an unedited weather strips nothing"
 nc._set_edit(s_wxr, "Wind Speed", psu.edit_to_si("9", "wind", nc.units))
 app.save_new()
 w8 = psu.parse(out_psu)
 assert psu.result_wrappers(
     w8, psu.find_model(w8, vres.name, "New Study")) == []
+assert s_res["_res"] == (False, "empty"), \
+    "the edited weather's per-case strip covers every wrapper here"
+# half-circle hover: the tip lists covered weathers, served on the State
+# cell only (display column #1)
+nc._set_res_state(s_res["iid"], True, "half", {"B", "A"}, kept=True)
+assert nc.tree.set(s_res["iid"], "state") == "▼ ◐"
+assert nc._icon_tips[s_res["iid"]] == "Weather results kept: A, B"
+assert nc.celltip.extra(s_res["iid"], "#1") == "Weather results kept: A, B"
+assert nc.celltip.extra(s_res["iid"], "#0") is None
+assert nc.celltip.extra(s_res["iid"], "#2") is None
+nc._refresh_icons()   # restore the computed state; non-half clears the tip
+assert s_res["iid"] not in nc._icon_tips
 assert s_res["_res"] == (False, "empty"), \
     "the edited weather's per-case strip covers every wrapper here"
 # half-circle hover: the tip lists covered weathers, served on the State
