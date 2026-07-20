@@ -1,4 +1,4 @@
-# Handoff — everything PHAST-validated as of 2026-07-18 (edit layer, edit-staling, Clear Location, Global/Local Parameters transfer incl. granular + per-study targeting, local weathers); pipeline feature-complete
+# Handoff — everything PHAST-validated as of 2026-07-19 (edit layer, edit-staling, Clear Location, Global/Local Parameters transfer incl. granular + per-study targeting, local weathers; 2026-07-19: results State column + dependency commands, PHAST-validated); pipeline feature-complete
 
 Everything through **writer v1 is done and validated in PHAST** (2026-07-10):
 reader/inspector, cross-file compare, the material equality engine, New File
@@ -407,6 +407,107 @@ Temperature/State and checks the Input mirror.
   same-name replace round-trips; check_gui: display order, global-vs-
   targeted copy, save round-trip, results survive an added weather.
 
+## 2026-07-19: results State column (display-only; self-check + check_gui green)
+
+**PHAST-validated 2026-07-19 (user)**: Copy with dependencies on a
+Garyville vessel + a weather rename + deleting one staged weather case —
+glyphs tracked each step, the saved file opened and behaved in PHAST;
+Retrieve Dependencies then restored the deleted case (the renamed one
+correctly left alone — presence matches label AND source name).
+**Source ▼ fix (same day, user report)**: every Source showed ▽ — the ▼
+keyed on DischargeResults wrappers, which only Vessels have. `_has_disch`
+now gives a Source's ▼ from its Dispersion segment input
+(`psu.source_segments`), which always travels and survives result strips
+(so a staged Source keeps ▼ even under a full strip preview); applied at
+all four glyph sites (model row, study aggregate, DG section row, New File
+refresh).
+**Copy Study fixes (same day)**: `_clone_staged` dropped the
+`clear_location` flag, and — Copy Study predating per-study params/
+weathers — cloned staged local param/weather items via `_insert_real`
+(raw rows, no LP/LW nesting) and lost `attrs` subsets. It now routes
+clones through the normal staging paths (`stage_params`/`stage_node`),
+then copies edits/label/attrs/all flags onto the new item;
+regression-locked in check_gui.
+
+- Every tree gains a **State column between Name and Type** (user spec);
+  Vessel/Source and Study rows show two glyphs: **▼**/**▽** discharge
+  results (present/none) + **●**/**◐**/**○** weather-results coverage (all
+  applicable cases — global + the study's local weathers / some, hovering
+  the State cell lists them / none). Source columns = what's in the file;
+  the **New File column previews what a save would keep**, refreshed on
+  every change (`NewFileColumn._refresh_icons`; state recorded on
+  `s["_res"]` for check_gui). A model's **Discharge section row carries
+  its own ▼/▽** (source state at insert; `_after_sections` re-overlays the
+  post-save state on staged models). **The New File circle counts a result
+  only if its weather case will EXIST in the output** (`_dest_weathers`: staged
+  Global Weathers + weathers staged into the container + the donor
+  study's locals, template first-Project fallback for donor-less
+  containers; lower-cased name match, a staged item contributes label AND
+  source name so a same-file rename still matches;
+  `psu.results_summary(present=)` filters) — copying a model without its
+  weather shows ▼ ○ until the weather is copied over (user call
+  2026-07-19; ● additionally requires no kept result pointing at a
+  weather missing from the destination). **▼ ignores weather presence**
+  (user call same day): discharge results are weather-independent (the
+  NON_DISCHARGE rule, pinned 2026-07-11) — only the strip plan hollows
+  it (the missing-weather pointer warning on save still stands).
+  Study/container rows aggregate
+  (▼ if any model; ● all full / ○ all empty / ◐ mixed).
+- **Effective-locals strip refinement** (user call 2026-07-19, prompted by
+  Garyville 007-015: its study carries a local Acc Int Cloud Disp
+  override, so an individually-copied vessel hit the local-change full
+  strip and no dependency copying could undo it): the local-parameter
+  strip now compares the model's source-study signature against the
+  destination's **EFFECTIVE** locals — donor categories overlaid with the
+  categories staged INTO the container (`staged_lp`/`_eff_sig` in
+  strip_plan; attr subsets narrow to `s["attrs"]`, matching the writer's
+  replace-and-revert semantics). Equal → results kept, so hand-assembling
+  the source study's locals at the destination works; the earlier blanket
+  "container receiving staged local params → strip" rule (`lp_changed`)
+  is GONE. Note the params copy must be **targeted at the study
+  container** — a copy to the global Parameters group doesn't change study
+  locals. Foreign GLOBAL params still full-strip everything. The 2026-07-18
+  strip-rule text below predates this refinement.
+- **Copy with dependencies / Retrieve Dependencies** (2026-07-19):
+  `NewFileColumn.missing_deps(s)` = what a staged model's results still
+  need — ("gwx"/"lwx"/"lp", node): wrapper weather cases missing at the
+  destination (or staged same-named from ANOTHER file with different
+  curated fields — the duel case), missing source-study local weathers,
+  and the source study's local param categories when `_eff_sig` ≠ source
+  `_local_sig` (those helpers + `_donor_of` were factored out of
+  strip_plan so deps/glyphs/plan share one implementation). Global Params
+  deliberately NOT deps (template supplies; foreign would strip all).
+  Source-column menu "Copy with dependencies" (`App.copy_with_deps`,
+  gated on Vessel/Source rows with wrappers; if the model duel keeps the
+  staged rival the retrieval runs for the survivor) = copy_to_new +
+  `App.retrieve_deps`; New File menu "Retrieve Dependencies" (menu index
+  8, `_deps_ctx` via _resolve_models so a study row works) does retrieval
+  alone. `App._stage_dep_weather` = the **weather duel**: same name from
+  another ws + differing `weather_fields` → `_show_compare(pick=)` Keep
+  staged / Use new (winner replaces via remove_staged+stage_node);
+  identical content dedups silently. Note: retrieval can't DELETE excess
+  local categories at the destination — an unfixable mismatch keeps the
+  glyphs hollow and Retrieve enabled (truthful). Glyphs are text (`_TRI` /
+  `_CIRC` + `_set_res_state`) and take the row's text color — the first cut
+  used colored PhotoImages in the Name column (blue/orange/red), replaced
+  by user call with the column placement (Treeview renders images only in
+  #0; per-cell text coloring doesn't exist; the fill state carries the same
+  information). **The `state` data column is stored LAST** so every
+  positional `values=` tuple keeps meaning cls/mole/mass; `displaycolumns`
+  shows it first — which is why `CellTip.text`/the extra hook resolve a
+  display id via `tree.column(col, "id")`, and why check_gui's CellTip
+  asserts address Type as display `#2`.
+- **save_new's strip logic moved to `NewFileColumn.strip_plan(template)`**
+  (+ `template_ws()`); save_new consumes the plan, so the glyph preview and
+  the writer share one implementation. `psu._wrapper_dropped` is now the
+  single drop predicate (write_psu's `dropped_wrappers` + the preview);
+  `psu.results_summary(ws, node, spec=None)` (per-wrapper facts cached in
+  `Workspace.res_cache`) and `psu.model_weather_names` feed the glyphs.
+  `NewFileColumn.on_change` became a method (refresh glyphs, then notify
+  the App's status bar). `CellTip` gained an `extra` hook — per-row hover
+  text shown even when the cell isn't truncated (the ◐ weather list,
+  served on the State cell).
+
 ## Next session: backlog (no large milestone outstanding)
 
 The transfer/edit/results pipeline is feature-complete. **Merging files is
@@ -571,6 +672,21 @@ explicitly.
   Input-side staleness (sentinel or state-1 phase) as **"Unknown"**. Pinned
   by `Sample_NullVesselSource`. **See "Edit staling rules" in README for the
   full which-edit-invalidates-what table.**
+- **Results-glyph layer (2026-07-19)**: `results_summary(ws, node, spec=,
+  present=)` — (has discharge results, weather coverage), optionally after
+  a strip spec and a destination-presence filter; per-wrapper facts cached
+  in `Workspace.res_cache`. `model_weather_names(ws, node)` — the
+  applicable cases (global + study locals). `_wrapper_dropped` — the ONE
+  drop predicate shared by write_psu's `dropped_wrappers` and the preview.
+  In gui.py: `_TRI`/`_CIRC`/`_has_disch` (a Source's ▼ = its Dispersion
+  segment input)/`_circle_state`/`_agg_results` + `TreeColumn
+  ._set_res_state` fill the **State column** (data column stored last,
+  displayed first via displaycolumns); `NewFileColumn._refresh_icons`
+  previews post-save state (`s["_res"]`), `_dest_weathers` = the
+  destination weather cases, `strip_plan`/`_eff_sig`/`_local_sig`/
+  `_donor_of` = the shared strip logic, `missing_deps` +
+  `App.copy_with_deps`/`retrieve_deps`/`_stage_dep_weather` = the
+  dependency commands incl. the weather duel.
 - `result_wrappers(ws, model)` / `RESULT_WRAPPERS` — a model's saved-result
   wrapper children (Success/NoResult); `strip_results` leaves their subtrees
   behind (PHAST's own delete-on-change, pinned by the results sample pair).

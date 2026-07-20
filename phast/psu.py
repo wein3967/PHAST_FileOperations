@@ -171,6 +171,7 @@ class Workspace:
     stream_by_guid: dict = field(default_factory=dict)  # stream guidHandle -> streamType node
     mw_by_component: dict = field(default_factory=dict)  # component name -> molecular weight (frozen only)
     xt_base: dict = field(default_factory=dict)  # -XT class label -> base class (for the writer)
+    res_cache: dict = field(default_factory=dict)  # model id -> [(is_discharge, weather)] per wrapper (results icons)
 
     def child_ids(self, nid: int) -> list[int]:
         return self.children.get(nid, [])
@@ -1153,6 +1154,61 @@ def wrapper_weather(ws: "Workspace", wrapper: "Node") -> str | None:
     return n.name if n is not None else None
 
 
+def _wrapper_dropped(is_disch: bool, wname: str | None, spec) -> bool:
+    """Whether one result wrapper is dropped by a strip spec (True = all;
+    a set = weather names and/or NON_DISCHARGE). The single predicate behind
+    write_psu's stripping AND the GUI's post-save results-icon preview."""
+    if spec is True:
+        return True
+    if not spec:
+        return False
+    return (NON_DISCHARGE in spec and not is_disch) or wname in spec
+
+
+def results_summary(ws: "Workspace", node: "Node", spec=None, present=None):
+    """(has discharge results, {weather names with non-discharge results})
+    for a Vessel/Source — the results glyphs' data. `spec` optionally
+    applies a write_psu strip spec first, giving what a save would KEEP.
+    `present` = lower-cased weather names that exist at the destination: a
+    wrapper computed under a weather NOT in it counts as absent (its case
+    won't exist in the output, so the result is unusable there); None = no
+    filter. Per-wrapper facts are cached on the workspace (loaded files are
+    immutable)."""
+    info = ws.res_cache.get(node.id)
+    if info is None:
+        info = ws.res_cache[node.id] = [
+            (is_discharge_wrapper(ws, x), wrapper_weather(ws, x))
+            for x in result_wrappers(ws, node)]
+    disch, wx = False, set()
+    for is_disch, wname in info:
+        if _wrapper_dropped(is_disch, wname, spec):
+            continue
+        if present is not None and wname is not None \
+                and wname.lower() not in present:
+            continue
+        if is_disch:
+            disch = True
+        elif wname:
+            wx.add(wname)
+    return disch, wx
+
+
+def model_weather_names(ws: "Workspace", node: "Node") -> set[str]:
+    """The weather cases applicable to a model: the global folder's weathers
+    plus its study's local weathers — the denominator for 'complete weather
+    results' in the results icons."""
+    wf = next((ws.nodes[c] for c in ws.child_ids(ws.root)
+               if ws.nodes[c].cls == "WeatherFolder"), None)
+    names = {ws.nodes[c].name for c in ws.child_ids(wf.id)
+             if ws.nodes[c].cls == "Weather"} if wf is not None else set()
+    p = node
+    while p is not None and p.cls != "Project":
+        p = ws.nodes.get(p.parent)
+    if p is not None:
+        names |= {x.name for x in local_weathers(ws, p.id)}
+    return names
+
+
 def is_linked_source(ws: "Workspace", node: "Node") -> bool:
     """True if a Source was generated from a Vessel (vs. created manually).
 
@@ -1666,12 +1722,8 @@ def write_psu(out_path: str, name: str, template: "Workspace",
         out = set()
         for c in ws.child_ids(mid):
             n = ws.nodes[c]
-            if n.cls not in RESULT_WRAPPERS:
-                continue
-            if spec is True \
-                    or (NON_DISCHARGE in spec
-                        and not is_discharge_wrapper(ws, n)) \
-                    or wrapper_weather(ws, n) in spec:
+            if n.cls in RESULT_WRAPPERS and _wrapper_dropped(
+                    is_discharge_wrapper(ws, n), wrapper_weather(ws, n), spec):
                 out.add(c)
         return out
 
@@ -3118,6 +3170,24 @@ def _self_check():
         wnames = {wrapper_weather(w, x) for x in wraps}
         assert None not in wnames and wnames, wnames
         wn_one = next(iter(wnames))
+
+        # results_summary / model_weather_names (the results icons' data):
+        # the run+saved vessel has discharge results and non-discharge results
+        # for every weather; the never-rerun copy has neither. A spec previews
+        # what a save keeps, mirroring write_psu's own drop predicate.
+        disch, cov = results_summary(w, v)
+        assert disch and cov == wnames, (disch, cov, wnames)
+        assert cov <= model_weather_names(w, v), "coverage within applicable"
+        assert results_summary(wn, vn) == (False, set())
+        assert results_summary(w, v, True) == (False, set()), "full strip"
+        d2, c2 = results_summary(w, v, {NON_DISCHARGE})
+        assert d2 and c2 == set(), "NON_DISCHARGE keeps only discharge"
+        d3, c3 = results_summary(w, v, {wn_one})
+        assert c3 == wnames - {wn_one}, "named weather case dropped"
+        assert results_summary(w, v, present=set()) == (False, set()), \
+            "no weather cases at the destination -> nothing usable"
+        d4, c4 = results_summary(w, v, present={wn_one.lower()})
+        assert c4 == {wn_one}, "present keeps only that case's results"
 
         # a weather rename carries through to the wrapper names (+ the pointer
         # already follows the renamed node)

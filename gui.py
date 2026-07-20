@@ -36,6 +36,47 @@ SECTION_FN = {"IN": psu.model_inputs, "DG": psu.model_discharge,
 # The Discharge section's field labels — stale ones render "-" (see _staled).
 DISCHARGE_LABELS = {lab for lab, *_ in psu._DISCHARGE_FIELDS}
 
+# --- results state glyphs (Vessel/Source + Study rows, "State" column) ------
+# ▼ = discharge results present, ▽ = none; ● / ◐ / ○ = weather-results
+# coverage (all / some / none of the applicable weather cases). Shown in a
+# dedicated State column between Name and Type (user call 2026-07-19). Text
+# glyphs render in the row's text color — a Treeview cell can't be colored
+# individually, so the earlier blue/orange/red PhotoImage icons were traded
+# for the column placement (the fill state carries the same information).
+# In a loaded file they show what IS saved; in the New File column they show
+# what a save WOULD keep (post strip rules).
+_TRI = {True: "▼", False: "▽"}
+_CIRC = {"full": "●", "half": "◐", "empty": "○"}
+
+
+def _has_disch(ws, node, wrapped: bool) -> bool:
+    """The ▼ state. A Vessel's discharge data is a computed RESULT (the
+    DischargeResults wrappers — `wrapped`); a Source's Discharge section is
+    its own Dispersion segment INPUT — always present, travels verbatim,
+    and result strips never touch it — so its glyph reflects the segment
+    data (user report 2026-07-19: Sources showed ▽ despite data)."""
+    return bool(psu.source_segments(ws, node)) if node.cls == "Source" \
+        else wrapped
+
+
+def _circle_state(wx: set, applicable: set) -> str:
+    """full = every applicable weather case covered, empty = none, else half."""
+    if not wx:
+        return "empty"
+    return "full" if wx >= applicable else "half"
+
+
+def _agg_results(per_model: list) -> tuple[bool, str, set]:
+    """Aggregate (disch, circle state, weather set) rows onto a Study row:
+    ▼ solid when ANY model has discharge results; circle full only when
+    EVERY model is full, empty when every model is empty, else half."""
+    tri = any(d for d, _, _ in per_model)
+    states = [c for _, c, _ in per_model]
+    circ = ("full" if all(c == "full" for c in states) else
+            "empty" if all(c == "empty" for c in states) else "half")
+    wx = set().union(*(w for _, _, w in per_model))
+    return tri, circ, wx
+
 
 def _is_param(s: dict) -> bool:
     """A staged parameter item (category/param subset) — its root node is a
@@ -63,6 +104,8 @@ class CellTip:
         self.tip = None
         self.cell = (None, None)
         self._bold = None   # lazy bold copy of the default font, for "input" rows
+        self.extra = None   # optional (iid, col) -> str: extra tip text shown
+                            # even untruncated (the results icons' weather list)
         tree.bind("<Motion>", self._motion, add="+")
         # these also reset the remembered cell — otherwise re-hovering the
         # cell the mouse left from would early-return in _motion and the tip
@@ -71,12 +114,15 @@ class CellTip:
             tree.bind(seq, lambda e: self._hide(reset=True), add="+")
 
     def text(self, iid, col) -> str:
-        """The full text of a cell; col is a display id ('#0', '#1', ...)."""
+        """The full text of a cell; col is a display id ('#0', '#1', ...) —
+        resolved to its data column, since displaycolumns reorders (the
+        State column displays first but is stored last)."""
         if col == "#0":
             return self.tree.item(iid, "text")
-        vals = self.tree.item(iid, "values")
-        i = int(col[1:]) - 1
-        return str(vals[i]) if 0 <= i < len(vals) else ""
+        try:
+            return str(self.tree.set(iid, self.tree.column(col, "id")))
+        except tk.TclError:
+            return ""
 
     def truncated(self, iid, col, text, heading=False) -> bool:
         """Whether the rendered text is wider than its column. The #0 indent is
@@ -118,6 +164,12 @@ class CellTip:
         text = (self.tree.heading(col, "text") if heading
                 else self.text(iid, col))
         if not text or not self.truncated(iid, col, text, heading):
+            text = ""
+        extra = (self.extra(iid, col)
+                 if self.extra is not None and iid and not heading else None)
+        if extra:
+            text = f"{text}\n{extra}" if text else extra
+        if not text:
             return
         self.tip = tw = tk.Toplevel(self.tree)
         tw.wm_overrideredirect(True)   # no title bar: a floating label
@@ -317,8 +369,11 @@ class TreeColumn(ttk.Frame):
     are identity (one workspace, bare iids).
     """
 
+    # "state" sits LAST in the data columns so existing positional values=
+    # tuples still map cls/mole/mass — but it DISPLAYS first, between Name
+    # and Type (displaycolumns in _build_tree)
     COLUMNS = (("cls", "Type", 180, True), ("mole", "Mole %", 70, False),
-               ("mass", "Mass %", 70, False))
+               ("mass", "Mass %", 70, False), ("state", "State", 50, False))
 
     def __init__(self, master, units):
         super().__init__(master)
@@ -327,17 +382,22 @@ class TreeColumn(ttk.Frame):
         self.views: dict[str, psu.View] = {}   # iid -> View, for curated rows
         self._vc = 0
         self._seg = None   # segment index while inserting a Segment's fields
+        self._icon_tips: dict[str, str] = {}   # iid -> results-icon hover text
 
     def _build_tree(self, selectmode="extended"):
         self.tree = ttk.Treeview(self, columns=[c[0] for c in self.COLUMNS],
                                  selectmode=selectmode, height=30)
+        # State (the results glyphs) displays first, right after Name
+        self.tree.configure(displaycolumns=["state"] + [
+            c[0] for c in self.COLUMNS if c[0] != "state"])
         self.tree.heading("#0", text="Name")
         # minwidths keep the columns readable in a narrow frame — beyond
         # them the tree overflows sideways and the horizontal bar takes over
         self.tree.column("#0", minwidth=150)
         for cid, hdg, width, stretch in self.COLUMNS:
             self.tree.heading(cid, text=hdg)
-            self.tree.column(cid, width=width, anchor="e", stretch=stretch,
+            self.tree.column(cid, width=width, stretch=stretch,
+                             anchor="center" if cid == "state" else "e",
                              minwidth=min(width, 100))
         # green = unfrozen (uses PHAST defaults), red = frozen (saved in file).
         self.tree.tag_configure("unfrozen", foreground="#0a7d28")
@@ -359,6 +419,10 @@ class TreeColumn(ttk.Frame):
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewOpen>>", self._expand)
         self.celltip = CellTip(self.tree)   # full text on hover when truncated
+        # hovering a row's State glyphs (◐) lists the covered weather cases
+        self.celltip.extra = lambda iid, col: (
+            self._icon_tips.get(iid) if col != "#0"
+            and self.tree.column(col, "id") == "state" else None)
 
     # --- iid namespacing hooks (identity here; see NewFileColumn) ---
     def _mk(self, body: str) -> str:
@@ -416,6 +480,15 @@ class TreeColumn(ttk.Frame):
         text = f"{view.label} [{view.count}]" if view.count is not None else view.label
         self.tree.insert(parent, "end", iid=iid, text=text,
                          values=vals or (type_text,), tags=tags)
+        if view.kind == "study" and view.real_id is not None:
+            per = []
+            for m in psu.study_models(self.ws, view.real_id):
+                d, wx = psu.results_summary(self.ws, m)
+                per.append((_has_disch(self.ws, m, d),
+                            _circle_state(wx, psu.model_weather_names(self.ws, m)),
+                            wx))
+            if per:   # aggregate results glyphs; empty studies show none
+                self._set_res_state(iid, *_agg_results(per))
         if view.kind == "pure":   # a Pure shows only its note, never its raw subtree
             has = view.real_id is not None and \
                 bool(psu.note(self.ws, self.ws.nodes[view.real_id]))
@@ -430,6 +503,16 @@ class TreeColumn(ttk.Frame):
         self._placeholder(iid, has)
         return iid
 
+    def _set_res_state(self, iid, disch: bool, circ: str, wx: set, kept=False):
+        """Fill a model/study row's State cell with the results glyphs; a
+        half circle's hover tip lists the covered weather cases."""
+        self.tree.set(iid, "state", f"{_TRI[disch]} {_CIRC[circ]}")
+        if circ == "half":
+            self._icon_tips[iid] = ("Weather results kept: " if kept else
+                                    "Weather results: ") + ", ".join(sorted(wx))
+        else:
+            self._icon_tips.pop(iid, None)
+
     def _insert_real(self, parent: str, nid: int) -> str:
         n = self.ws.nodes[nid]
         typ = FRIENDLY.get(n.cls, n.cls)
@@ -437,7 +520,12 @@ class TreeColumn(ttk.Frame):
             typ = "Source (from vessel)" if psu.is_linked_source(self.ws, n) else "Source (manual)"
         iid = self._mk(str(nid))
         self.tree.insert(parent, "end", iid=iid, text=n.name or "(unnamed)", values=(typ,))
-        self._placeholder(iid, bool(self.ws.child_ids(nid)))
+        if n.cls in ("Vessel", "Source"):   # results glyphs (source state;
+            disch, wx = psu.results_summary(self.ws, n)   # the New File
+            disch = _has_disch(self.ws, n, disch)
+            circ = _circle_state(wx, psu.model_weather_names(self.ws, n))
+            self._set_res_state(iid, disch, circ, wx)     # column re-overlays
+        self._placeholder(iid, bool(self.ws.child_ids(nid)))  # post-save state
         return iid
 
     def _insert_weather(self, parent: str, node):
@@ -579,10 +667,16 @@ class TreeColumn(ttk.Frame):
             bund = "Yes" if psu.model_bund(self.ws, node)[0] else "No"
             nseg = len(psu.source_segments(self.ws, node))
             dgv = f"{nseg} segment{'s' if nseg != 1 else ''}" if nseg else ""
+            # the Discharge row carries the ▼/▽ glyph (source state; the New
+            # File column re-overlays the post-save state in _after_sections)
+            dg_glyph = _TRI[_has_disch(self.ws, node,
+                                       psu.results_summary(self.ws, node)[0])]
             for pref, label, val in (("IN", "Input", ""), ("DG", "Discharge", dgv),
                                      ("BD", "Bund", bund)):
                 sid = self._mk(f"{pref}{real_id}")
                 self.tree.insert(iid, "end", iid=sid, text=label, values=(val,))
+                if pref == "DG":
+                    self.tree.set(sid, "state", dg_glyph)
                 self.tree.insert(sid, "end", iid=sid + ".__", text="…")
             # the user note is its own row after Bund (not an Input field)
             ev = self._edited_value("Note")
@@ -671,7 +765,8 @@ class FileColumn(TreeColumn):
     """
 
     def __init__(self, master, ws: psu.Workspace, units,
-                 on_close=None, on_move=None, on_compare=None, on_copy=None):
+                 on_close=None, on_move=None, on_compare=None, on_copy=None,
+                 on_copy_deps=None):
         super().__init__(master, units)
         self.ws = ws
 
@@ -691,6 +786,7 @@ class FileColumn(TreeColumn):
         if on_compare or on_copy:   # right-click a row -> context menu
             self._cmp_key = None
             self._copy_iids = ()
+            self._deps_iids = ()
             self._menu = tk.Menu(self, tearoff=0)
             if on_compare:
                 self._menu.add_command(label="Compare across files",
@@ -699,6 +795,13 @@ class FileColumn(TreeColumn):
                 self._menu.add_command(
                     label="Copy to new file",
                     command=lambda: [on_copy(self, i) for i in self._copy_iids])
+            if on_copy_deps:
+                # a Vessel/Source with saved results: copy it AND stage what
+                # those results need (weathers + source-study local params)
+                self._menu.add_command(
+                    label="Copy with dependencies",
+                    command=lambda: [on_copy_deps(self, i)
+                                     for i in self._deps_iids])
             self.tree.bind("<Button-3>", self._popup)
 
         for v in psu.outline(ws):
@@ -761,13 +864,18 @@ class FileColumn(TreeColumn):
             return
         self._cmp_key = self.compare_key(iid)
         self._copy_iids = self.copy_targets(iid)
+        self._deps_iids = tuple(
+            i for i in self._copy_iids if i.isdigit()
+            and self.ws.nodes[int(i)].cls in ("Vessel", "Source")
+            and psu.result_wrappers(self.ws, self.ws.nodes[int(i)]))
         if self._cmp_key is None and not self._copy_iids:
             return
         if iid not in self.tree.selection():   # keep a multi-selection intact
             self.tree.selection_set(iid)
             self.tree.focus(iid)
         for label, ok in (("Compare across files", self._cmp_key is not None),
-                          ("Copy to new file", bool(self._copy_iids))):
+                          ("Copy to new file", bool(self._copy_iids)),
+                          ("Copy with dependencies", bool(self._deps_iids))):
             try:
                 self._menu.entryconfig(label, state="normal" if ok else "disabled")
             except tk.TclError:
@@ -794,9 +902,11 @@ class NewFileColumn(TreeColumn):
     COLUMNS = TreeColumn.COLUMNS + (("src", "From", 120, False),)
     GROUPS = ("Studies", "Materials", "Global Weathers", "Parameters")
 
-    def __init__(self, master, units, on_close, on_save=None, on_change=None):
+    def __init__(self, master, units, on_close, on_save=None, on_change=None,
+                 on_retrieve=None):
         super().__init__(master, units)
-        self.on_change = on_change or (lambda: None)   # staging/edit changes
+        self._notify = on_change or (lambda: None)   # App's status-bar refresh
+        self._retrieve_cb = on_retrieve   # App.retrieve_deps (needs the duel)
         self.staged: list[dict] = []
         self.containers: dict[str, dict] = {}   # study-container iid -> meta
         self._src: dict[int, psu.Workspace] = {}   # namespace k -> source ws
@@ -836,6 +946,7 @@ class NewFileColumn(TreeColumn):
                            ("Change to Unfrozen", self._toggle_unfreeze),
                            ("Remove Results", self._toggle_results),
                            ("Clear Location", self._toggle_location),
+                           ("Retrieve Dependencies", self._retrieve),
                            ("Remove", self._remove)):
             self._menu.add_command(label=label, command=cmd)
         self._edit_ctx = None      # (staged item, its node, field label)
@@ -847,11 +958,18 @@ class NewFileColumn(TreeColumn):
         self._add_study_ok = False
         self._copy_study_ctx = None   # a study container iid to clone
         self._revert_ctx = None       # revert plan for the right-clicked row
+        self._deps_ctx = None         # staged models with missing_deps
         self.tree.bind("<Button-3>", self._popup)
         self.tree.bind("<F2>", self._f2)         # keyboard rename / edit
         self.tree.bind("<Double-1>", self._double)   # dbl-click = Edit or Rename
         self.tree.bind("<Delete>", self._delete_key)   # Delete = Remove
         self._dragmove = DragMove(self)   # drag models between study containers
+
+    def on_change(self):
+        """Every staging/edit/flag change funnels through here: refresh the
+        post-save results icons, then tell the App (status bar)."""
+        self._refresh_icons()
+        self._notify()
 
     # --- iid namespacing: staged item k prefixes all its rows "k|..." ---
     def _mk(self, body: str) -> str:
@@ -945,6 +1063,306 @@ class NewFileColumn(TreeColumn):
                         out.add(lab)
         return out
 
+    # --- post-save result stripping (save_new + the results-icon preview) ---
+    def template_ws(self) -> psu.Workspace | None:
+        """The template workspace a save would use: the most common source
+        workspace among the staged items (None when nothing is staged)."""
+        cands = [c["ws"] for c in self.containers.values()
+                 if c["ws"] is not None] + [s["ws"] for s in self.staged]
+        if not cands:
+            return None
+        counts = Counter(id(w) for w in cands)
+        return next(w for w in cands if id(w) == counts.most_common(1)[0][0])
+
+    @staticmethod
+    def _local_sig(ws, pid) -> tuple:
+        """A study's local-parameter signature: (category cls, modified
+        attrs/values) tuples. LOCAL PARAMETERS only — local-weather
+        differences are handled per-weather (adding a weather never
+        invalidates results)."""
+        if ws is None or pid is None:
+            return ()
+        lp = psu.local_params(ws, pid)
+        if lp is None:
+            return ()
+        return tuple(sorted((c.cls, tuple(psu.modified_param_attrs(ws, c)))
+                            for c in psu.param_categories(ws, lp)))
+
+    def _donor_of(self, group, template):
+        """A container's donor study as (ws, project id): its own donor,
+        else the template's first Project — the scaffolding a donor-less
+        (generated/added) study clones."""
+        c = self.containers.get(group)
+        if c is not None and c["ws"] is not None and c["ids"]:
+            return c["ws"], c["ids"][0]
+        first = next((n for n in template.nodes.values()
+                      if n.cls == "Project"), None) \
+            if template is not None else None
+        return template, (first.id if first is not None else None)
+
+    def _eff_sig(self, group, template) -> tuple:
+        """The EFFECTIVE local parameters at a destination study: the donor
+        study's categories overlaid with the categories staged into the
+        container (a staged category replaces the same-class donor one on
+        save; an attr subset reverts the category's other modified attrs to
+        default — exactly the writer's local_params= semantics). A model
+        keeps its results only when this equals its source study's
+        signature — so hand-assembling the source study's locals at the
+        destination counts (user call 2026-07-19)."""
+        dws, dpid = self._donor_of(group, template)
+        cats = {}
+        if dws is not None and dpid is not None:
+            lp = psu.local_params(dws, dpid)
+            if lp is not None:
+                for c in psu.param_categories(dws, lp):
+                    cats[c.cls] = tuple(psu.modified_param_attrs(dws, c))
+        for x in self.staged:
+            if x["group"] == group and _is_param(x):
+                cat = x["ws"].nodes[x["ids"][0]]
+                mods = psu.modified_param_attrs(x["ws"], cat)
+                if x.get("attrs") is not None:
+                    mods = [t for t in mods if t[0] in x["attrs"]]
+                cats[cat.cls] = tuple(mods)
+        return tuple(sorted(cats.items()))
+
+    def missing_deps(self, s) -> list[tuple[str, object]]:
+        """What a staged Vessel/Source's saved results still need to be
+        usable in the output — drives "Copy with dependencies" / "Retrieve
+        Dependencies": ("gwx", Weather node) a global weather case its
+        wrappers were computed under that is missing at the destination OR
+        staged from another file with different content (the duel case);
+        ("lwx", Weather node) a missing source-study local weather (staged
+        into the container); ("lp", RefData node) the source study's local
+        parameter categories when the destination's effective locals
+        differ. Global Parameters are deliberately NOT dependencies: the
+        template supplies the global set, and copying a foreign one would
+        strip every staged model. Empty when nothing is missing."""
+        if s["group"] not in self.containers or _non_model(s):
+            return []
+        template = self.template_ws()
+        if template is None:
+            return []
+        ws = s["ws"]
+        node = ws.nodes[s["ids"][0]]
+        p = node
+        while p is not None and p.cls != "Project":
+            p = ws.nodes.get(p.parent)
+        out: list[tuple[str, object]] = []
+        psu.results_summary(ws, node)              # primes ws.res_cache
+        need = {nm for _, nm in ws.res_cache[node.id] if nm}
+        if need:
+            cases = self._dest_weathers(s["group"], template)
+            present = set().union(*cases) if cases else set()
+            locs = {x.name.lower(): x
+                    for x in psu.local_weathers(ws, p.id)} if p else {}
+            wf = next((ws.nodes[c] for c in ws.child_ids(ws.root)
+                       if ws.nodes[c].cls == "WeatherFolder"), None)
+            glob = {ws.nodes[c].name.lower(): ws.nodes[c]
+                    for c in ws.child_ids(wf.id)
+                    if ws.nodes[c].cls == "Weather"} if wf is not None else {}
+            wfields = lambda w_, n_: [(f.label, f.value) for f in
+                                      psu.weather_fields(w_, n_, self.units)]
+            for nm in sorted(need):
+                low = nm.lower()
+                if low in present:
+                    # present by name — but a same-named staged global from
+                    # ANOTHER file with different content is a clash worth
+                    # surfacing (retrieval runs it through the duel)
+                    prev = self.find_staged("Global Weathers", nm)
+                    if prev is not None and prev["ws"] is not ws \
+                            and low in glob and wfields(
+                                prev["ws"], prev["ws"].nodes[prev["ids"][0]]) \
+                            != wfields(ws, glob[low]):
+                        out.append(("gwx", glob[low]))
+                elif low in locs:
+                    out.append(("lwx", locs[low]))
+                elif low in glob:
+                    out.append(("gwx", glob[low]))
+        if self._eff_sig(s["group"], template) \
+                != self._local_sig(ws, p.id if p else None):
+            lp = psu.local_params(ws, p.id) if p is not None else None
+            if lp is not None:
+                out += [("lp", c) for c in psu.param_categories(ws, lp)]
+        return out
+
+    def strip_plan(self, template) -> dict[int, object]:
+        """id(staged model item) -> the strip spec a save would apply: True
+        (all result wrappers) or a set of weather names and/or
+        psu.NON_DISCHARGE; absent = results kept. The single source of truth
+        shared by save_new and the results icons, so the preview can't drift
+        from what the writer does.
+
+        The rules (user decisions, PHAST-validated): PHAST deletes a model's
+        saved results when an input changes without a re-run. Vessels: a
+        P/T/Leak Size edit invalidates the discharge calc -> ALL wrappers go;
+        any other value edit (Mass/Volume/Height/Direction/Bund) keeps the
+        still-valid discharge wrappers (NON_DISCHARGE). Sources: any non-Note
+        edit strips all (segments/bund feed every calc). A value-edited
+        staged weather stales just that case across every model — same as
+        its explicit per-weather "Remove Results". A foreign global
+        Parameters item full-strips every staged model. LOCAL parameters
+        (refined 2026-07-19): a model keeps its results only when the
+        destination study's EFFECTIVE locals — the donor's categories
+        overlaid with those staged into the container — equal its source
+        study's; any difference full-strips, and hand-assembling the source
+        study's locals at the destination counts as equal. A staged local
+        weather replacing a same-named donor one stales that case; a model
+        whose source study's local weathers are missing at its destination
+        loses those cases. Notes and renames never strip."""
+        nc = self
+        wx_stale = {s["ws"].nodes[s["ids"][0]].name for s in nc.staged
+                    if s["group"] == "Global Weathers"
+                    and (s.get("strip_results_weather")
+                         or any(lab != "Note"
+                                for lab in s.get("edits") or {}))}
+        disch_inputs = {"Pressure", "Temperature", "Leak Size"}
+        granular = [s for s in nc.staged if s["group"] == "Parameters"
+                    and s["ws"].nodes[s["ids"][0]].cls.endswith("RefData")]
+        foreign_params = any(s["ws"] is not template for s in granular)
+
+        def _src_project(s):
+            p = s["ws"].nodes[s["ids"][0]]
+            while p is not None and p.cls != "Project":
+                p = s["ws"].nodes.get(p.parent)
+            return p
+        _donor = lambda group: self._donor_of(group, template)
+        eff_cache: dict[str, tuple] = {}
+
+        def _local_change(s) -> bool:
+            g = s["group"]
+            if g not in eff_cache:
+                eff_cache[g] = self._eff_sig(g, template)
+            p = _src_project(s)
+            return self._local_sig(s["ws"], p.id if p else None) != eff_cache[g]
+        # a staged local weather REPLACING a same-named one in the target
+        # study's donor stales the results computed under that weather case
+        lw_stale: dict[str, set] = {}
+        staged_lwx: dict[str, set] = {}
+        for s in nc.staged:
+            if s["group"] in nc.containers \
+                    and s["ws"].nodes[s["ids"][0]].cls == "Weather":
+                nm = s["ws"].nodes[s["ids"][0]].name
+                staged_lwx.setdefault(s["group"], set()).add(nm.lower())
+                dws, dpid = _donor(s["group"])
+                if dws is not None and dpid is not None and nm.lower() in \
+                        {x.name.lower() for x in psu.local_weathers(dws, dpid)}:
+                    lw_stale.setdefault(s["group"], set()).add(nm)
+        # a model whose SOURCE study had local weathers that don't exist at
+        # its destination (donor's locals + weathers staged into the
+        # container + staged global weathers) loses THOSE weathers' wrappers
+        # — their pointers can't resolve in the output. Adding a weather
+        # never strips; results are per calc x weather.
+        staged_gwx = {s["ws"].nodes[s["ids"][0]].name.lower()
+                      for s in nc.staged if s["group"] == "Global Weathers"}
+
+        def _missing_wx(s) -> set:
+            p = _src_project(s)
+            src = psu.local_weathers(s["ws"], p.id) if p is not None else []
+            if not src:
+                return set()
+            dws, dpid = _donor(s["group"])
+            dst = {x.name.lower() for x in psu.local_weathers(dws, dpid)} \
+                if dws is not None and dpid is not None else set()
+            dst |= staged_lwx.get(s["group"], set()) | staged_gwx
+            return {x.name for x in src if x.name.lower() not in dst}
+        plan: dict[int, object] = {}
+        for s in nc.staged:
+            if s["group"] not in nc.containers or _non_model(s):
+                continue
+            labs = {lab for lab in (s.get("edits") or {}) if lab != "Note"}
+            is_source = s["ws"].nodes[s["ids"][0]].cls == "Source"
+            miss = _missing_wx(s)
+            if s.get("strip_results") or foreign_params or _local_change(s) \
+                    or labs & disch_inputs or (labs and is_source):
+                plan[id(s)] = True
+            elif labs or wx_stale or lw_stale.get(s["group"]) or miss:
+                spec = set(wx_stale) | lw_stale.get(s["group"], set()) | miss
+                if labs:
+                    spec.add(psu.NON_DISCHARGE)
+                plan[id(s)] = spec
+        return plan
+
+    def _dest_weathers(self, group, template) -> list[set]:
+        """The weather cases that will EXIST in the output for models staged
+        in study container `group`: one lower-cased alias-name set per case.
+        Staged Global Weathers and weathers staged into the container carry
+        {label, source name} (a rename keeps the wrapper pointer valid on
+        the same-file path); the container donor study's local weathers
+        (the template's first Project for a donor-less container — the New
+        Study clones its scaffolding) carry their name. A name-based
+        approximation of the writer's pointer/extern resolution: a result
+        computed under a weather case NOT present here is unusable in the
+        output, so the glyphs count it as absent (user call 2026-07-19)."""
+        cases = []
+        for x in self.staged:
+            if x["group"] == "Global Weathers" or (
+                    x["group"] == group
+                    and x["ws"].nodes[x["ids"][0]].cls == "Weather"):
+                cases.append({x["label"].lower(),
+                              x["ws"].nodes[x["ids"][0]].name.lower()})
+        dws, dpid = self._donor_of(group, template)
+        if dws is not None and dpid is not None:
+            cases += [{x.name.lower()}
+                      for x in psu.local_weathers(dws, dpid)]
+        return cases
+
+    def _refresh_icons(self):
+        """Results glyphs on staged models + study containers, showing what
+        a save would KEEP: source results minus the strip plan, counting
+        only results whose weather case exists at the destination
+        (_dest_weathers). Runs on every change; also records the state on
+        the item (s["_res"]) for tests."""
+        template = self.template_ws()
+        plan = self.strip_plan(template) if template is not None else {}
+        agg: dict[str, list] = {}
+        cases_of: dict[str, list] = {}
+        for s in self.staged:
+            if s["group"] not in self.containers or _non_model(s):
+                continue
+            g = s["group"]
+            if g not in cases_of:
+                cases_of[g] = self._dest_weathers(g, template)
+            cases = cases_of[g]
+            present = set().union(*cases) if cases else set()
+            spec = plan.get(id(s))
+            node = s["ws"].nodes[s["ids"][0]]
+            # ▼ ignores weather presence: the discharge calc depends only on
+            # P/T/inventory/Leak Size (pinned 2026-07-11, the NON_DISCHARGE
+            # rule), so its results are the same under every weather case —
+            # only the strip plan can hollow it. The circle stays
+            # destination-filtered.
+            disch, surv = psu.results_summary(s["ws"], node, spec)
+            disch = _has_disch(s["ws"], node, disch)   # a Source's segment
+            wx = psu.results_summary(s["ws"], node, spec,   # input survives
+                                     present=present)[1]    # any strip
+            low = {w.lower() for w in wx}
+            # ● = every destination case has results AND no kept result
+            # points at a weather missing from the destination; ○ = nothing
+            # usable; ◐ = in between (hover lists the usable cases)
+            if not wx:
+                circ = "empty"
+            elif all(cs & low for cs in cases) \
+                    and {w.lower() for w in surv} <= present:
+                circ = "full"
+            else:
+                circ = "half"
+            s["_res"] = (disch, circ)
+            agg.setdefault(g, []).append((disch, circ, wx))
+            if self.tree.exists(s["iid"]):
+                self._set_res_state(s["iid"], disch, circ, wx, kept=True)
+            dg = s["iid"].partition("|")[0] + f"|DG{node.id}"
+            if self.tree.exists(dg):   # the Discharge row's own ▼/▽
+                self.tree.set(dg, "state", _TRI[disch])
+        for iid in self.containers:
+            if not self.tree.exists(iid):
+                continue
+            per = agg.get(iid)
+            if per:
+                self._set_res_state(iid, *_agg_results(per), kept=True)
+            else:   # empty study (or only local params/weathers): no glyphs
+                self.tree.set(iid, "state", "")
+                self._icon_tips.pop(iid, None)
+
     # --- "modified" marker propagation (blue bold up the tree) ---
     def _modified(self, s: dict) -> bool:
         return bool(s.get("edits")) or s.get("strip_results") \
@@ -993,6 +1411,7 @@ class NewFileColumn(TreeColumn):
         s = self._ns.get(self._cur)
         if s is not None:
             self._refresh_marks(s)
+            self._refresh_icons()   # the fresh Discharge row's post-save ▼/▽
 
     def _refresh_marks(self, s: dict):
         """Propagate the modified marker up: edits mark their section/segment
@@ -1210,34 +1629,42 @@ class NewFileColumn(TreeColumn):
         return iid
 
     def _clone_staged(self, s: dict, group: str):
-        """Stage a fresh copy of an already-staged Vessel/Source under another
-        container, carrying its edits, rename, and result/unfreeze flags — the
-        model side of Copy Study."""
-        self._k += 1
-        self._cur = self._k
-        ws = s["ws"]
-        self._src[self._k] = ws
-        self.ws = ws
-        node = ws.nodes[s["ids"][0]]
-        iid = self._insert_real(group, node.id)
-        self.tree.set(iid, "src", s["src"])
-        clone = {"group": group, "label": s["label"], "ws": ws,
-                 "ids": list(s["ids"]), "iid": iid, "src": s["src"]}
+        """Stage a fresh copy of an already-staged item under another
+        container — Vessels/Sources, local parameter categories, and local
+        weathers alike (the item side of Copy Study). Inserts go through
+        the normal staging paths so params/weathers nest under their Local
+        Parameters / Local Weathers display rows; edits, a rename, an attr
+        subset, and every flag (incl. clear_location — fixed 2026-07-19)
+        travel with the clone."""
+        node = s["ws"].nodes[s["ids"][0]]
+        ok = (self.stage_params(s["ws"], "cat", node, s["src"], group)
+              if _is_param(s)
+              else self.stage_node(s["ws"], node, s["src"], group))
+        if not ok:   # can't happen for a fresh container (unique names)
+            return
+        clone = self.find_staged(group, node.name)
+        clone["label"] = s["label"]
+        if s["label"] != node.name:   # carry a rename into the tree row
+            self.tree.item(clone["iid"], text=s["label"])
+            self._sort_group(group)
         if s.get("edits"):
             clone["edits"] = dict(s["edits"])   # values are immutable scalars
-        for flag in ("strip_results", "strip_results_weather", "unfreeze"):
+        if s.get("attrs") is not None:          # a single-param subset
+            clone["attrs"] = set(s["attrs"])
+            self.tree.set(clone["iid"], "cls",
+                          f"{len(clone['attrs'])} modified")
+        for flag in ("strip_results", "strip_results_weather", "unfreeze",
+                     "clear_location"):
             if s.get(flag):
                 clone[flag] = s[flag]
-        self.staged.append(clone)
-        self._ns[self._k] = clone
-        self._recount(group)
-        self._sort_group(group)
-        self._refresh_marks(clone)
+        if not _is_param(s):   # params carry no modified markers
+            self._refresh_marks(clone)
 
     def copy_study(self, src_iid: str, name: str) -> str | None:
-        """Clone a study container and every model in it into a NEW container
-        with a unique name; edits/renames/flags on each model travel. None if
-        the source isn't a container or the name is blank/taken."""
+        """Clone a study container and everything staged in it — models,
+        local parameter categories, local weathers — into a NEW container
+        with a unique name; edits/renames/flags/attr-subsets travel. None
+        if the source isn't a container or the name is blank/taken."""
         if src_iid not in self.containers:
             return None
         new_iid = self.add_empty_study(name)   # validates uniqueness
@@ -1445,6 +1872,7 @@ class NewFileColumn(TreeColumn):
         self._add_study_ok = iid == "Studies"
         self._copy_study_ctx = iid if iid in self.containers else None
         self._revert_ctx = self._revert_plan(iid)
+        self._deps_ctx = [s for s in models if self.missing_deps(s)] or None
 
     def _popup(self, event):
         iid = self.tree.identify_row(event.y)
@@ -1474,13 +1902,15 @@ class NewFileColumn(TreeColumn):
                      else "Clear Location")
         # 0 Add Study | 1 Copy Study | 2 Edit… | 3 Rename… |
         # 4 Revert to Source | 5 Change/Restore Frozen |
-        # 6 Remove/Restore Results | 7 Clear/Restore Location | 8 Remove
+        # 6 Remove/Restore Results | 7 Clear/Restore Location |
+        # 8 Retrieve Dependencies | 9 Remove
         states = (self._add_study_ok, self._copy_study_ctx is not None,
                   editable, self._rename_ctx is not None,
                   self._revert_ctx is not None,
                   self._unfreeze_ctx is not None,
                   self._results_ctx is not None,
-                  self._location_ctx is not None, removable)
+                  self._location_ctx is not None,
+                  self._deps_ctx is not None, removable)
         if not any(states):
             return
         for i, ok in enumerate(states):
@@ -1509,6 +1939,13 @@ class NewFileColumn(TreeColumn):
             s[flag] = on
             self._refresh_marks(s)
         self.on_change()
+
+    def _retrieve(self):
+        """Right-click "Retrieve Dependencies": stage what the resolved
+        staged models' saved results still need (missing_deps) — runs
+        through the App so weather clashes can open the duel."""
+        if self._deps_ctx and self._retrieve_cb is not None:
+            self._retrieve_cb(self._deps_ctx)
 
     def _toggle_location(self):
         """Flag/unflag clearing a staged model's map location (East/North set
@@ -2424,7 +2861,8 @@ class App(tk.Tk):
             return
         col = FileColumn(self.paned, ws, psu.UNIT_SYSTEMS[self.units_name.get()],
                          on_close=self.close_column, on_move=self.move_column,
-                         on_compare=self.compare, on_copy=self.copy_to_new)
+                         on_compare=self.compare, on_copy=self.copy_to_new,
+                         on_copy_deps=self.copy_with_deps)
         if self.newcol is not None:   # keep the New File column pinned far right
             self.paned.insert(len(self.columns), col)
         else:
@@ -2439,7 +2877,8 @@ class App(tk.Tk):
             self.newcol = NewFileColumn(self.paned, psu.UNIT_SYSTEMS[self.units_name.get()],
                                         on_close=self.close_new,
                                         on_save=self.save_new,
-                                        on_change=self.update_status)
+                                        on_change=self.update_status,
+                                        on_retrieve=self.retrieve_deps)
             self.paned.add(self.newcol, weight=1)
 
     def save_new(self, _col=None):
@@ -2447,13 +2886,10 @@ class App(tk.Tk):
         The template scaffolding comes from the most common source workspace
         among the staged items. Only PHAST can prove the output valid."""
         nc = self.newcol
-        cands = ([c["ws"] for c in nc.containers.values() if c["ws"] is not None]
-                 + [s["ws"] for s in nc.staged]) if nc else []
-        if not cands:
+        template = nc.template_ws() if nc else None
+        if template is None:
             messagebox.showinfo("Save New File", "Nothing staged yet.")
             return
-        counts = Counter(id(w) for w in cands)
-        template = next(w for w in cands if id(w) == counts.most_common(1)[0][0])
         path = filedialog.asksaveasfilename(
             title="Save New File", defaultextension=".PSU",
             filetypes=[("PHAST workspace", "*.PSU"), ("All", "*.*")])
@@ -2495,123 +2931,17 @@ class App(tk.Tk):
             if (s["group"] in nc.containers or s["group"] == "Global Weathers") \
                     and s["label"] != s["ws"].nodes[s["ids"][0]].name:
                 renames[(id(s["ws"]), s["ids"][0])] = s["label"]
-        # stale results: PHAST deletes a model's saved results when an input
-        # changes without a re-run (pinned by Sample_SavedResults vs
-        # Sample_NoSavedResults) — mimic it, scoped to what the change
-        # actually invalidates (user decision 2026-07-11). Notes and renames
-        # never strip. Vessels: a P/T/Leak Size edit invalidates the
-        # discharge calc -> ALL wrappers go; a Height/Direction/Bund-only
-        # edit keeps the still-valid discharge wrappers (NON_DISCHARGE).
-        # Sources: any non-Note edit strips all (segments/bund feed every
-        # calc). A value-edited staged weather stales just that case across
-        # every model — same as its explicit per-weather "Remove Results".
-        wx_stale = {s["ws"].nodes[s["ids"][0]].name for s in nc.staged
-                    if s["group"] == "Global Weathers"
-                    and (s.get("strip_results_weather")
-                         or any(lab != "Note"
-                                for lab in s.get("edits") or {}))}
-        disch_inputs = {"Pressure", "Temperature", "Leak Size"}
-        # ponytail: + Mass/Volume here if they ever become editable
-        # any Parameters change — a foreign whole set, or a staged category/
-        # single-param value from another file — invalidates every staged
-        # model's saved results (computed under the old set; user rule:
-        # removed for all weather cases), so strip them all
-        granular = [s for s in nc.staged if s["group"] == "Parameters"
-                    and s["ws"].nodes[s["ids"][0]].cls.endswith("RefData")]
-        foreign_params = (params is not None and params[0] is not template) \
-            or any(s["ws"] is not template for s in granular)
-
-        # LOCAL parameters changing for a study also invalidate its models'
-        # results (user rule): a model landing in a container whose donor
-        # study's local-param content differs from the model's own source
-        # study gets a full strip. Same study -> same locals -> no strip.
-        def _local_sig(ws, pid):
-            # LOCAL PARAMETERS only — local-weather differences are handled
-            # per-weather below (adding a weather never invalidates results)
-            if ws is None or pid is None:
-                return ()
-            lp = psu.local_params(ws, pid)
-            if lp is None:
-                return ()
-            return tuple(sorted((c.cls, tuple(psu.modified_param_attrs(ws, c)))
-                                for c in psu.param_categories(ws, lp)))
-        first_prj = next((n for n in template.nodes.values()
-                          if n.cls == "Project"), None)
-
-        def _local_change(s) -> bool:
-            c = nc.containers[s["group"]]
-            dws, dpid = (c["ws"], c["ids"][0]) \
-                if c["ws"] is not None and c["ids"] else \
-                (template, first_prj.id if first_prj is not None else None)
-            p = s["ws"].nodes[s["ids"][0]]
-            while p is not None and p.cls != "Project":
-                p = s["ws"].nodes.get(p.parent)
-            return _local_sig(s["ws"], p.id if p else None) \
-                != _local_sig(dws, dpid)
-        # a study receiving staged local parameters has its local params
-        # changed -> its models' results go (all weather cases, user rule)
-        lp_changed = {s["group"] for s in nc.staged
-                      if s["group"] in nc.containers and _is_param(s)}
-        # a staged local weather REPLACING a same-named one in the target
-        # study's donor stales the results computed under that weather case
-        lw_stale: dict[str, set] = {}
-        for s in nc.staged:
-            if s["group"] in nc.containers \
-                    and s["ws"].nodes[s["ids"][0]].cls == "Weather":
-                c = nc.containers[s["group"]]
-                dws, dpid = (c["ws"], c["ids"][0]) \
-                    if c["ws"] is not None and c["ids"] else \
-                    (template, first_prj.id if first_prj is not None else None)
-                nm = s["ws"].nodes[s["ids"][0]].name
-                if dws is not None and dpid is not None and nm.lower() in \
-                        {x.name.lower() for x in psu.local_weathers(dws, dpid)}:
-                    lw_stale.setdefault(s["group"], set()).add(nm)
-        # a model whose SOURCE study had local weathers that don't exist at
-        # its destination (donor's locals + weathers staged into the
-        # container + staged global weathers) loses THOSE weathers' wrappers
-        # — their pointers can't resolve in the output. Adding a weather
-        # never strips; results are per calc x weather.
-        staged_gwx = {s["ws"].nodes[s["ids"][0]].name.lower() for s in nc.staged
-                      if s["group"] == "Global Weathers"}
-        staged_lwx: dict[str, set] = {}
-        for s in nc.staged:
-            if s["group"] in nc.containers \
-                    and s["ws"].nodes[s["ids"][0]].cls == "Weather":
-                staged_lwx.setdefault(s["group"], set()).add(
-                    s["ws"].nodes[s["ids"][0]].name.lower())
-
-        def _missing_wx(s) -> set:
-            p = s["ws"].nodes[s["ids"][0]]
-            while p is not None and p.cls != "Project":
-                p = s["ws"].nodes.get(p.parent)
-            src = psu.local_weathers(s["ws"], p.id) if p is not None else []
-            if not src:
-                return set()
-            c = nc.containers[s["group"]]
-            dws, dpid = (c["ws"], c["ids"][0]) \
-                if c["ws"] is not None and c["ids"] else \
-                (template, first_prj.id if first_prj is not None else None)
-            dst = {x.name.lower() for x in psu.local_weathers(dws, dpid)} \
-                if dws is not None and dpid is not None else set()
-            dst |= staged_lwx.get(s["group"], set()) | staged_gwx
-            return {x.name for x in src if x.name.lower() not in dst}
+        # stale results: which models lose which wrappers — nc.strip_plan is
+        # the single source of truth (it also drives the results-icon
+        # preview); see its docstring for the full PHAST-validated rules
+        plan = nc.strip_plan(template)
         strip = {}
         for s in nc.staged:
-            if s["group"] not in nc.containers or _non_model(s):
-                continue
-            key = (id(s["ws"]), s["ids"][0])
-            labs = {lab for lab in (s.get("edits") or {}) if lab != "Note"}
-            is_source = s["ws"].nodes[s["ids"][0]].cls == "Source"
-            miss = _missing_wx(s)
-            if s.get("strip_results") or foreign_params or _local_change(s) \
-                    or s["group"] in lp_changed \
-                    or labs & disch_inputs or (labs and is_source):
-                strip[key] = True
-            elif labs or wx_stale or lw_stale.get(s["group"]) or miss:
-                spec = set(wx_stale) | lw_stale.get(s["group"], set()) | miss
-                if labs:
-                    spec.add(psu.NON_DISCHARGE)
-                strip[key] = spec
+            spec = plan.get(id(s))
+            if spec:
+                strip[(id(s["ws"]), s["ids"][0])] = spec
+        granular = [s for s in nc.staged if s["group"] == "Parameters"
+                    and s["ws"].nodes[s["ids"][0]].cls.endswith("RefData")]
         # Pures forced to Unfrozen: drop their registry DataItems (by chemical
         # name — registry data is shared by name)
         unfreeze = {s["ws"].nodes[s["ids"][0]].name for s in nc.staged
@@ -2941,6 +3271,74 @@ class App(tk.Tk):
                 v = psu.View(p.name, "pure", [p.id], real_id=p.id,
                              frozen=p.name in frozen)
                 self._stage_mat(ws, v, fname, "Pures")
+
+    def copy_with_deps(self, col: FileColumn, iid):
+        """Right-click "Copy with dependencies": the normal copy (material,
+        study targeting, name-clash duels), then stage whatever its saved
+        results still need (missing_deps: weather cases + source-study
+        local parameters; Global Parameters deliberately excluded). If a
+        name-clash duel kept a previously staged rival, the retrieval runs
+        for that survivor instead."""
+        n = col.ws.nodes[int(iid)]
+        self.copy_to_new(col, iid)
+        nc = self.newcol
+        if nc is None:
+            return
+        s = next((x for x in nc.staged if x["ws"] is col.ws and x["ids"]
+                  and x["ids"][0] == n.id
+                  and x["group"] in nc.containers), None)
+        if s is None:   # the duel kept the staged rival — fetch deps for it
+            low = n.name.lower()
+            s = next((x for x in nc.staged if x["group"] in nc.containers
+                      and not _non_model(x)
+                      and x["label"].lower() == low), None)
+        if s is not None:
+            self.retrieve_deps([s])
+
+    def retrieve_deps(self, items: list[dict]):
+        """Stage what each staged model's saved results still need
+        (missing_deps): global weather cases (clashes with a different-file
+        same-named staged weather open the pick-a-winner duel), source-study
+        local weathers into the container, and the source study's local
+        parameter categories (the effective-locals match). The glyphs fill
+        in as the dependencies land."""
+        nc = self.newcol
+        for s in items:
+            for kind, node in nc.missing_deps(s):
+                if kind == "lp":
+                    nc.stage_params(s["ws"], "cat", node, s["src"],
+                                    group=s["group"])
+                elif kind == "lwx":
+                    nc.stage_node(s["ws"], node, s["src"], s["group"])
+                else:   # "gwx"
+                    self._stage_dep_weather(s["ws"], node, s["src"])
+
+    def _stage_dep_weather(self, ws, wnode, fname):
+        """Stage a dependency weather into Global Weathers. A same-named
+        weather already staged from another source dedups silently when its
+        curated fields match; differing content opens the modal duel (Keep
+        staged / Use new — the material/model clash pattern)."""
+        nc = self.newcol
+        prev = nc.find_staged("Global Weathers", wnode.name)
+        if prev is None:
+            nc.stage_node(ws, wnode, fname, "Global Weathers")
+            return
+        if prev["ws"] is ws and prev["ids"][0] == wnode.id:
+            return   # the very node — already staged
+        units = psu.UNIT_SYSTEMS[self.units_name.get()]
+        ca = self._weather_cells(prev["ws"], prev["ws"].nodes[prev["ids"][0]],
+                                 units)
+        cb = self._weather_cells(ws, wnode, units)
+        if ca == cb:
+            return   # same content -> silent dedup
+        per_file = [(f"Staged — {prev['src']}", ca), (f"New — {fname}", cb)]
+        choice = self._show_compare(
+            f"Weather conflict: {wnode.name} — pick the winner",
+            self._ordered_labels(per_file, model=False), per_file,
+            pick=("Keep staged", "Use new"))
+        if choice == 1:
+            nc.remove_staged(prev)
+            nc.stage_node(ws, wnode, fname, "Global Weathers")
 
     def close_column(self, col: FileColumn):
         self.paned.forget(col)
