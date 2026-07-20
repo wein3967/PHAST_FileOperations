@@ -38,10 +38,15 @@ carrying their hidden references along.
 > weather-clash duel), and the **effective-locals strip refinement**
 > (hand-assembled local params keep results) — see "Results State
 > column", "Copy with dependencies", and the Parameters strip rules.
-> Writer fixes (2026-07-11–12): staged
+> **2026-07-19 second batch: deep Model/Weather equality** — a same-named
+> Vessel/Source or Weather staged from another source now compares on its
+> **full on-disk subtree** (`psu.deep_signature`): identical content dedups
+> silently, a real difference opens the duel with one red row per deep
+> difference — see "Deep Model/Weather equality". Staging-only; no writer
+> change. Writer fixes (2026-07-11–12): staged
 > weather pointers resolve regardless of copy order, and two donor-less
 > studies keep distinct node ids. See [`HANDOFF.md`](HANDOFF.md) for
-> remaining backlog (import-and-rename, deep Model/Weather equality).
+> remaining backlog (import-and-rename a material).
 
 ## Run
 
@@ -178,9 +183,14 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       material names). Import-and-rename arrives with the writer. Pures also
       display-simplified: they expand to only a Note row.
 - [x] **Model name-clash duel**: copying a Vessel/Source whose name is already
-      staged under New Study opens a **modal** compare window (same format as
+      staged in the same study container runs the **deep-equality check**
+      first (2026-07-19, see "Deep Model/Weather equality"): identical
+      content dedups silently — the staged item and its edits stay — and only
+      a real difference opens the **modal** compare window (same format as
       Compare: Study, Input/Discharge fields, material as normalized mole %,
-      differing rows red) with a *Keep staged* / *Use new* button per column.
+      differing rows red, **plus one red row per deep-signature difference**
+      so content outside the curated views is visible) with a *Keep staged* /
+      *Use new* button per column.
       The winner (and its linked material) stays; the loser is discarded. A
       replaced model's old material remains staged (remove it by hand).
       Model names can legitimately repeat across Studies, so the clash check
@@ -412,12 +422,42 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       **"Retrieve Dependencies"** runs the same retrieval for
       already-staged models (enabled only when something is missing). A
       needed weather whose **name** is already staged **from another file
-      with different content** opens the **weather duel** (curated-field
-      compare, Keep staged / Use new — identical content dedups silently).
+      with different content** opens the **weather duel** (deep-equality
+      compare since 2026-07-19: curated fields + one red row per deep
+      difference, Keep staged / Use new — identical content dedups
+      silently).
       The glyphs fill in as dependencies land; retrieval is driven by
       `NewFileColumn.missing_deps()`, which reuses the glyphs'
       `_dest_weathers`/`_eff_sig` logic so the menu, the icons, and the
       strip plan can't disagree.
+- [x] **Deep Model/Weather equality** (2026-07-19): a name match is only
+      identity — equality now compares the **entire on-disk subtree**
+      (`psu.deep_signature(ws, node)`: every stored attribute of a model's
+      ~19 parameter-tab children, or a Weather + its WeatherParameters, read
+      via `read_block`, which seeks straight to a block through the byte
+      offset the parser now records per node — instant even on the 532 MB
+      file). Excluded as cross-file noise: node ids and PS pointers
+      (renumbered/remapped between files), `RunState`/`ChildIndex`/
+      `Expanded` bookkeeping, and state-6 stored values (placeholders, per
+      the parameters doctrine — two defaults are equal whatever they store).
+      Saved-result **wrappers are compared by name** (calc × weather) as one
+      "Saved results" entry — payload values deliberately not compared —
+      so results presence is a visible difference, never silently dropped.
+      Everything else compares by its exact on-disk string **at any state**:
+      real input data sits at state 1 too (`StreamGuid`, a Weather's
+      `PasqIndex`, a Source's segment `Temperatures`), and model-subtree
+      state-1 values are stable across PHAST saves (the SaveStripCheck
+      comparison — only the material stream's cache refreshed).
+      `psu.deep_rows(sa, sb)` renders each difference as a per-side row for
+      the duel dialogs; empty = safe to dedup. Wired into every staging
+      clash: models (`_stage_model`), weathers on **all** paths — direct
+      copy, bulk folder copy, study-targeted local weathers, and dependency
+      retrieval share `App._stage_weather` (which replaced the deps-only
+      `_stage_dep_weather` and its curated-fields-only compare). Pinned by
+      the sample pair + SaveStripCheck: SavedResults vs NoSavedResults
+      differ **only** in wrapper presence (the change was reverted before
+      saving — inputs byte-identical), SavedResults vs SaveStripCheck in
+      exactly `Discharge · Temperature` + the wrappers.
 - [ ] **Import-and-rename** a material (fresh unique name + `guidHandle`;
       PHAST enforces unique material names) — see [`HANDOFF.md`](HANDOFF.md).
       (Merging into an existing file is achievable today: load both files,

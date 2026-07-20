@@ -199,27 +199,48 @@ assert len(nc.tree.get_children("newstudy")) == 1
 app.copy_to_new(colA, str(m.id))
 assert not duels
 
-# same-named model from a second parse of the file -> duel; "Keep staged"
+# same-named model from a second parse of the SAME file -> deep-equal ->
+# silent dedup, NO duel (deep Model equality, 2026-07-19)
 app.load("examples/Sample_MoleMassBasis.PSU")
 colF = app.columns[-1]
 m2 = next(n for n in colF.ws.by_class("Vessel") + colF.ws.by_class("Source")
           if n.name == m.name)
-fake_show_compare.choice = 0
 app.copy_to_new(colF, str(m2.id))
-assert len(duels) == 1 and duels[0][3] == ("Keep staged", "Use new")
-kept = nc.find_staged("newstudy", m.name)
-assert kept["ws"] is colA.ws, "keep-staged must not replace"
+assert not duels, "identical content must dedup without a duel"
+assert nc.find_staged("newstudy", m.name)["ws"] is colA.ws, \
+    "dedup must keep the staged item"
 assert len(nc.tree.get_children("newstudy")) == 1
-# duel rows carry both columns' cells (compare-window format)
-(h1, c1), (h2, c2) = duels[0][2]
+
+# genuinely different same-named model (Sample_SavedResults vs
+# SaveStripCheck: one Temperature apart, wrappers present vs stripped) ->
+# duel carrying the deep-diff rows; "Keep staged"
+fake_show_compare.choice = 0   # any linked-material clash: keep staged
+app.load("examples/Sample_SavedResults.PSU")
+colFa = app.columns[-1]
+va = colFa.ws.by_class("Vessel")[0]
+app.copy_to_new(colFa, str(va.id))     # no model clash: lands beside m
+base = len(duels)                      # material duels may have fired
+app.load("examples/SaveStripCheck.PSU")
+colFb = app.columns[-1]
+vb = next(n for n in colFb.ws.by_class("Vessel") if n.name == va.name)
+app.copy_to_new(colFb, str(vb.id))
+duel = duels[base]                     # the model duel fires before material staging
+assert len(duels) == base + 1 and duel[3] == ("Keep staged", "Use new")
+assert nc.find_staged("newstudy", va.name)["ws"] is colFa.ws, \
+    "keep-staged must not replace"
+# duel rows carry both columns' cells PLUS the deep-signature diffs
+(h1, c1), (h2, c2) = duel[2]
 assert h1.startswith("Staged") and h2.startswith("New") and c1 and c2
+assert "Discharge · Temperature" in c1 and "Saved results" in c1, list(c1)
+assert c1["Discharge · Temperature"] != c2["Discharge · Temperature"]
+assert "Discharge · Temperature" in duel[1]   # ordered labels include it
 
 # duel again; "Use new" -> replaced, renders, material still staged
 fake_show_compare.choice = 1
-app.copy_to_new(colF, str(m2.id))
-assert nc.find_staged("newstudy", m.name)["ws"] is colF.ws, "use-new must replace"
-assert len(nc.tree.get_children("newstudy")) == 1
-row = nc.tree.get_children("newstudy")[0]
+app.copy_to_new(colFb, str(vb.id))
+assert nc.find_staged("newstudy", va.name)["ws"] is colFb.ws, "use-new must replace"
+assert len(nc.tree.get_children("newstudy")) == 2   # m + the replaced 000-000
+row = nc.find_staged("newstudy", va.name)["iid"]
 nc_expand(row)
 assert [nc.tree.item(s, "text") for s in nc.tree.get_children(row)] == \
     ["Input", "Discharge", "Bund", "Note"]
@@ -1020,11 +1041,24 @@ assert {x["label"] for x in nc.staged
         if x["group"] == "Global Weathers"} == exp_wx
 
 # weather clash: a same-named weather with DIFFERENT content staged from
-# another source opens the pick-a-winner duel (Keep staged / Use new)
-wDup = psu.parse("examples/Sample_SavedResults.PSU")
+# another source opens the pick-a-winner duel (Keep staged / Use new).
+# Deep equality reads the FILE (not Node.attrs), so the rival must differ
+# on disk: write a copy of the sample with the weather's stored WindSpeed
+# changed, and parse that.
+dup_psu = os.path.join(os.environ.get("TEMP", "."), "smoke_dupwx.PSU")
+_src = "examples/Sample_SavedResults.PSU"
+_w0 = psu.parse(_src)
+_wx0 = next(x for x in _w0.by_class("Weather")
+            if _w0.nodes[x.parent].cls == "WeatherFolder")
+_k = _wx0.line0 + psu.read_block(_src, _wx0).index("-A DS WindSpeed") + 2
+_lines = list(psu.iter_lines(_src))
+_lines[_k] = "9.900000000000000e+001"          # the WindSpeed value line
+with open(dup_psu, "w", encoding="utf-16") as f:
+    f.write("\n".join(_lines) + "\n")
+wDup = psu.parse(dup_psu)
 wxD = next(x for x in wDup.by_class("Weather")
            if wDup.nodes[x.parent].cls == "WeatherFolder")
-wxD.attrs["WindSpeed"] = "99.0"     # make the curated fields differ
+assert wxD.attrs["WindSpeed"] == "9.900000000000000e+001"
 app.close_new(app.newcol); app.new_file(); nc = app.newcol
 nc.stage_node(wDup, wxD, "Dup.PSU", "Global Weathers")
 app._show_compare = lambda t, l, pf, pick=None: 0 if pick else None
@@ -1041,6 +1075,14 @@ sw = nc.find_staged("Global Weathers", wxD.name)
 assert sw["ws"] is colR.ws, "Use new: the model's own weather replaces it"
 nc._compute_ctx(sD["iid"])
 assert nc._deps_ctx is None
+# identical content from a fresh parse -> deep-equal -> silent dedup, no duel
+app._show_compare = lambda *a, **k: (_ for _ in ()).throw(
+    AssertionError("deep-equal weather must not duel"))
+w3 = psu.parse("examples/Sample_SavedResults.PSU")
+wx3 = next(x for x in w3.by_class("Weather")
+           if w3.nodes[x.parent].cls == "WeatherFolder")
+assert app._stage_weather(w3, wx3, "S3.PSU", "Global Weathers") is False
+assert nc.find_staged("Global Weathers", wx3.name)["ws"] is colR.ws
 app._show_compare = default_sc
 
 # --- a Source's ▼ reflects its Dispersion segment INPUT, not the

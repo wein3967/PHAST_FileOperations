@@ -3108,7 +3108,7 @@ class App(tk.Tk):
             for c in ws.child_ids(obj.real_id):
                 n = ws.nodes[c]
                 if n.cls == "Weather":
-                    nc.stage_node(ws, n, fname, "Global Weathers")
+                    self._stage_weather(ws, n, fname, "Global Weathers")
             return
         if kind == "study":   # a named container; models staged into it one by one
             c_iid = nc.add_study(ws, obj, fname)
@@ -3120,12 +3120,7 @@ class App(tk.Tk):
             # column; else the generated New Study
             group = (target if target in nc.containers
                      else nc.selected_study() or nc.default_study())
-            prev = nc.find_staged(group, obj.name)
-            if prev is not None and prev["ws"] is ws and prev["ids"][0] == obj.id:
-                messagebox.showinfo("Copy to new file",
-                                    f"{obj.name!r} is already staged.")
-                return
-            self._stage_model(ws, obj, fname, group)
+            self._stage_model(ws, obj, fname, group, quiet=False)
             return
         if kind in ("params", "params_set", "params_cat", "params_val"):
             # destination: the drop target (drag) or the study highlighted in
@@ -3158,33 +3153,57 @@ class App(tk.Tk):
             # neither it stays a Global Weather
             wgroup = (target if target in nc.containers
                       else nc.selected_study() or "Global Weathers")
-            ok, label = nc.stage_node(ws, obj, fname, wgroup), obj.name
+            self._stage_weather(ws, obj, fname, wgroup, quiet=False)
+            return
         if not ok:
             messagebox.showinfo("Copy to new file", f"{label!r} is already staged.")
 
-    def _stage_model(self, ws, node, fname, group) -> bool:
+    def _stage_model(self, ws, node, fname, group, quiet=True) -> bool:
         """Stage a Vessel/Source into a study container; a name clash within
-        that study opens the modal duel. Its material travels too."""
+        that study runs the deep-equality check (psu.deep_signature — the full
+        on-disk subtree, not just the curated fields): identical content
+        dedups silently (the staged item and its edits stay), a real
+        difference opens the modal duel with one red row per deep difference.
+        Its material travels too. The already-staged notices only show for
+        direct copies (quiet=False)."""
         nc = self.newcol
         prev = nc.find_staged(group, node.name)
         if prev is not None:
             if prev["ws"] is ws and prev["ids"][0] == node.id:
+                if not quiet:
+                    messagebox.showinfo("Copy to new file",
+                                        f"{node.name!r} is already staged.")
                 return False   # the same node again (e.g. a re-copied study)
-            if not self._model_duel(prev, ws, node, fname):
+            rows = psu.deep_rows(
+                psu.deep_signature(prev["ws"], prev["ws"].nodes[prev["ids"][0]]),
+                psu.deep_signature(ws, node))
+            if not rows:       # same content -> silent dedup
+                if not quiet:
+                    messagebox.showinfo(
+                        "Copy to new file",
+                        f"{node.name!r} is already staged (same content).")
+                return False
+            if not self._model_duel(prev, ws, node, fname, rows):
                 return False   # user kept the staged one (or closed the dialog)
             nc.remove_staged(prev)   # its material stays staged; remove by hand
         nc.stage_node(ws, node, fname, group)
         self._stage_material(ws, node, fname)
         return True
 
-    def _model_duel(self, prev, ws, node, fname) -> bool:
+    def _model_duel(self, prev, ws, node, fname, rows=()) -> bool:
         """Two same-named Vessels/Sources want the same staged slot: modal
-        side-by-side compare (the Compare window + a pick button per column).
-        True if the incoming model should replace the staged one."""
+        side-by-side compare (the Compare window + a pick button per column),
+        the curated cells plus one red row per deep-signature difference
+        (`rows` from psu.deep_rows — differences outside the curated views
+        would otherwise be invisible). True if the incoming model should
+        replace the staged one."""
         units = psu.UNIT_SYSTEMS[self.units_name.get()]
         pm = prev["ws"].nodes[prev["ids"][0]]
-        per_file = [(f"Staged — {prev['src']}", self._model_cells(prev["ws"], pm, units)),
-                    (f"New — {fname}", self._model_cells(ws, node, units))]
+        ca = self._model_cells(prev["ws"], pm, units)
+        cb = self._model_cells(ws, node, units)
+        for label, av, bv in rows:
+            ca[label], cb[label] = av, bv
+        per_file = [(f"Staged — {prev['src']}", ca), (f"New — {fname}", cb)]
         choice = self._show_compare(f"Name clash: {node.name} — pick the winner",
                                     self._ordered_labels(per_file, model=True),
                                     per_file,
@@ -3309,28 +3328,44 @@ class App(tk.Tk):
                     nc.stage_params(s["ws"], "cat", node, s["src"],
                                     group=s["group"])
                 elif kind == "lwx":
-                    nc.stage_node(s["ws"], node, s["src"], s["group"])
+                    self._stage_weather(s["ws"], node, s["src"], s["group"])
                 else:   # "gwx"
-                    self._stage_dep_weather(s["ws"], node, s["src"])
+                    self._stage_weather(s["ws"], node, s["src"], "Global Weathers")
 
-    def _stage_dep_weather(self, ws, wnode, fname):
-        """Stage a dependency weather into Global Weathers. A same-named
-        weather already staged from another source dedups silently when its
-        curated fields match; differing content opens the modal duel (Keep
-        staged / Use new — the material/model clash pattern)."""
+    def _stage_weather(self, ws, wnode, fname, group, quiet=True) -> bool:
+        """Stage a Weather (into Global Weathers or a study container — the
+        dependency retrieval and every copy path share this). A same-name
+        collision runs the deep-equality check (psu.deep_signature — the
+        whole on-disk subtree, so uncurated WeatherParameters differences
+        count too): identical content dedups silently; a real difference
+        opens the modal duel (curated fields + one red row per deep
+        difference, Keep staged / Use new — the material/model clash
+        pattern). True if the incoming weather ends up staged. The
+        already-staged notices only show for direct copies (quiet=False)."""
         nc = self.newcol
-        prev = nc.find_staged("Global Weathers", wnode.name)
+        prev = nc.find_staged(group, wnode.name)
         if prev is None:
-            nc.stage_node(ws, wnode, fname, "Global Weathers")
-            return
+            return nc.stage_node(ws, wnode, fname, group)
         if prev["ws"] is ws and prev["ids"][0] == wnode.id:
-            return   # the very node — already staged
+            if not quiet:
+                messagebox.showinfo("Copy to new file",
+                                    f"{wnode.name!r} is already staged.")
+            return False   # the very node — already staged
+        rows = psu.deep_rows(
+            psu.deep_signature(prev["ws"], prev["ws"].nodes[prev["ids"][0]]),
+            psu.deep_signature(ws, wnode))
+        if not rows:
+            if not quiet:
+                messagebox.showinfo(
+                    "Copy to new file",
+                    f"{wnode.name!r} is already staged (same content).")
+            return False   # same content -> silent dedup
         units = psu.UNIT_SYSTEMS[self.units_name.get()]
         ca = self._weather_cells(prev["ws"], prev["ws"].nodes[prev["ids"][0]],
                                  units)
         cb = self._weather_cells(ws, wnode, units)
-        if ca == cb:
-            return   # same content -> silent dedup
+        for label, av, bv in rows:
+            ca[label], cb[label] = av, bv
         per_file = [(f"Staged — {prev['src']}", ca), (f"New — {fname}", cb)]
         choice = self._show_compare(
             f"Weather conflict: {wnode.name} — pick the winner",
@@ -3338,7 +3373,8 @@ class App(tk.Tk):
             pick=("Keep staged", "Use new"))
         if choice == 1:
             nc.remove_staged(prev)
-            nc.stage_node(ws, wnode, fname, "Global Weathers")
+            return nc.stage_node(ws, wnode, fname, group)
+        return False
 
     def close_column(self, col: FileColumn):
         self.paned.forget(col)

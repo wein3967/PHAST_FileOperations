@@ -145,6 +145,23 @@ def iter_lines(path: str):
             yield line[:-1] if line.endswith("\n") else line
 
 
+def _iter_off(path: str):
+    """(byte offset of the line's start, line) pairs — iter_lines plus the
+    arithmetic that lets read_block seek straight to a node's block. Offsets
+    assume UTF-16LE (2 bytes per code unit; non-ASCII lines are re-encoded so
+    surrogate pairs count exactly). A big-endian file (never seen in practice)
+    yields offset -1 throughout — read_block then falls back to streaming."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    le = not head.startswith(b"\xfe\xff")
+    sep = 4 if b"\r\x00\n\x00" in head else 2   # \r\n vs \n, in bytes
+    pos = 2 if head.startswith((b"\xff\xfe", b"\xfe\xff")) else 0
+    for line in iter_lines(path):
+        yield (pos if le else -1), line
+        pos += (2 * len(line) if line.isascii()
+                else len(line.encode("utf-16-le"))) + sep
+
+
 @dataclass(slots=True)
 class Node:
     id: int
@@ -158,6 +175,7 @@ class Node:
     attrs: dict[str, str] = field(default_factory=dict)  # kept scalars (KEEP_ATTRS)
     aflags: dict[str, str] = field(default_factory=dict)  # per-attr state code
     arrays: dict[str, list[str]] = field(default_factory=dict)  # full arrays (KEEP_ARRAYS)
+    off0: int = -1      # byte offset of the -XO line (read_block's seek fast path)
     # ^ the line after each -A header: 6 = PHAST default (stored value ignored),
     #   7 = user-specified. (Other codes like 1/3 appear on always-set internals.)
 
@@ -222,14 +240,14 @@ def parse(path: str, progress=None) -> Workspace:
     nodes: dict[int, Node] = {}
     cur_cls = ""
     xt_base: dict[str, str] = {}
-    it = enumerate(iter_lines(path))
+    it = enumerate(_iter_off(path))
     next(it), next(it)            # header lines 1-2
     try:                          # header line 3: "NodeCount <N>"
-        total = int(next(it)[1].split()[1])
+        total = int(next(it)[1][1].split()[1])
     except (ValueError, IndexError):
         total = 0
-    nextline = lambda: next(it)[1]   # noqa: E731
-    for line0, s in it:
+    nextline = lambda: next(it)[1][1]   # noqa: E731
+    for line0, (off0, s) in it:
         if s.startswith("-XT "):
             # Label is the type discriminator (Vessel, Weather, ...).
             head = s[4:]
@@ -249,7 +267,7 @@ def parse(path: str, progress=None) -> Workspace:
         kflags: dict[str, str] = {}
         karrays: dict[str, list[str]] = {}
         while True:
-            line1, a = next(it)
+            line1, (_, a) = next(it)
             if a == "*":
                 break
             _, typ, attr = a.split(" ", 2)  # "-A", TYPE, AttrName
@@ -293,7 +311,7 @@ def parse(path: str, progress=None) -> Workspace:
             else:
                 raise ValueError(f"unknown attr type {typ!r} at line {line1}")
         nodes[nid] = Node(nid, cur_cls, name, key, parent, refs, line0, line1,
-                          kept, kflags, karrays)
+                          kept, kflags, karrays, off0)
         if progress is not None and len(nodes) % 2048 == 0:
             progress(len(nodes), total)
 
@@ -529,6 +547,107 @@ def signature_rows(sa: dict, sb: dict) -> list[tuple[str, str, str]]:
             out.append((f"Property · {p}",
                         fmt(pa[p]) if p in pa else "—",
                         fmt(pb[p]) if p in pb else "—"))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Deep Model/Weather equality: a full-subtree content signature read from the
+# ON-DISK blocks (read_block seeks via Node.off0; the parse keeps only a
+# curated attr subset in memory). Same duel contract as the material engine:
+# equal signatures -> silent dedup, any difference -> deep_rows feeds the
+# red rows of the pick-a-winner dialog.
+
+DEEP_SKIP_ATTRS = {"RunState", "ChildIndex", "Expanded"}   # bookkeeping only:
+# RunState proven not meaningful (identical with and without saved results),
+# ChildIndex is sibling position, Expanded is the PHAST GUI's tree state.
+
+
+def _block_attrs(lines):
+    """Iterate one block's attribute entries as (type, attr, state, values).
+    `lines` is read_block output: the -XO and Node header lines, then -A
+    entries (scalar: state + one value line; array: state + count + values),
+    closed by '*'."""
+    i = 2
+    while i < len(lines):
+        s = lines[i]
+        if not s.startswith("-A "):
+            break
+        _, typ, attr = s.split(" ", 2)
+        state = lines[i + 1]
+        if typ in SCALAR:
+            yield typ, attr, state, (lines[i + 2],)
+            i += 3
+        else:
+            cnt = int(lines[i + 2])
+            yield typ, attr, state, tuple(lines[i + 3:i + 3 + cnt])
+            i += 3 + cnt
+
+
+def deep_signature(ws: "Workspace", node: "Node") -> dict:
+    """{row label: (state code, stored value strings)} for everything a
+    Vessel/Source/Weather subtree stores on disk — deep *equality*, where a
+    name match is only identity (the curated field views cover a fraction of
+    the ~19 parameter-tab children a model carries).
+
+    Read from the file via read_block, so it reflects the SOURCE content —
+    staged edits live on the staged item, not here. Excluded as cross-file
+    noise: node ids and every PS pointer (renumbered/remapped between files)
+    and the DEEP_SKIP_ATTRS bookkeeping. A state-6 entry drops its stored
+    value (a placeholder, not data — the parameters doctrine). Saved-result
+    wrappers are not walked: their presence is one "Saved results" entry
+    listing the sorted wrapper names (calc × weather; payload values
+    deliberately not compared). Everything else compares by its exact
+    on-disk string at ANY state — real input data sits at state 1 too
+    (StreamGuid, a Weather's PasqIndex, a Source's segment Temperatures),
+    and model-subtree state-1 values are stable across PHAST saves (the
+    SaveStripCheck comparison: only the material stream's cache refreshed).
+    """
+    sig: dict[str, tuple] = {}
+    wraps: list[str] = []
+
+    def walk(n, prefix):
+        for typ, attr, state, vals in _block_attrs(read_block(ws.path, n)):
+            if typ == "PS" or attr in DEEP_SKIP_ATTRS:
+                continue
+            sig[prefix + attr] = ("6", ()) if state == "6" else (state, vals)
+        seen: dict[str, int] = {}
+        for c in sorted((ws.nodes[k] for k in ws.child_ids(n.id)),
+                        key=lambda k: (k.cls, k.name, k.id)):
+            if c.cls in RESULT_WRAPPERS:
+                wraps.append(c.name)
+                continue
+            label = c.name
+            seen[label] = seen.get(label, 0) + 1
+            if seen[label] > 1:
+                label = f"{label} #{seen[label]}"
+            walk(c, f"{prefix}{label} · ")
+
+    walk(node, "")
+    sig["Saved results"] = ("", tuple(sorted(wraps)))
+    return sig
+
+
+def deep_rows(sa: dict, sb: dict) -> list[tuple[str, str, str]]:
+    """(label, side-a display, side-b display) for every deep_signature
+    difference — the model/weather duel's red rows. Empty = same content,
+    safe to dedup silently. '—' marks an attr absent on that side,
+    '(default)' a state-6 entry; the state code is appended only when it is
+    what differs (same stored value, different state)."""
+    def disp(e, other):
+        if e is None:
+            return "—"
+        st, vals = e
+        if st == "6":
+            return "(default)"
+        v = ", ".join(vals) if vals else "(empty)"
+        if other is not None and other[0] != st and other[1] == vals:
+            return f"{v} [state {st}]"
+        return v
+    out = []
+    for k in sorted(set(sa) | set(sb), key=str.lower):
+        ea, eb = sa.get(k), sb.get(k)
+        if ea != eb:
+            out.append((k, disp(ea, eb), disp(eb, ea)))
     return out
 
 
@@ -1444,8 +1563,19 @@ def edit_display(value, kind, units) -> str:
 def read_block(path: str, node: Node) -> list[str]:
     """Return the exact source lines of one object's block (for display/round-trip).
 
-    Streams and stops at the block's end, so it never loads the whole file.
-    """
+    Seeks straight to the block when the parse recorded its byte offset
+    (Node.off0) — what makes deep_signature instant on a 532 MB file — and
+    falls back to a streaming scan otherwise (offset -1, or the sanity guard:
+    the seeked-to line must be the block's own "-XO " line)."""
+    n = node.line1 - node.line0 + 1
+    if node.off0 >= 0:
+        with open(path, "rb") as f:
+            f.seek(node.off0)
+            t = io.TextIOWrapper(f, encoding="utf-16-le")
+            out = [t.readline() for _ in range(n)]
+        out = [s[:-1] if s.endswith("\n") else s for s in out]
+        if out and out[0].startswith("-XO "):
+            return out
     out = []
     for i, s in enumerate(iter_lines(path)):
         if i < node.line0:
@@ -3284,6 +3414,38 @@ def _self_check():
         os.remove(tmp)
         print("  cross-ws staged weather resolves a grafted model's result "
               "pointers (extern indexes grafts, not just kept nodes)")
+
+        # deep Model/Weather equality (deep_signature / deep_rows) + the seek
+        # fast path that makes it instant (read_block via Node.off0)
+        for n in list(w.nodes.values())[::7]:   # every 7th node: seek == stream
+            fast = read_block(w.path, n)
+            keep, n.off0 = n.off0, -1
+            assert fast == read_block(w.path, n), (n.id, n.cls)
+            n.off0 = keep
+        sa = deep_signature(w, v)
+        assert len(sa["Saved results"][1]) == 8
+        v2 = next(n for n in w2.nodes.values() if n.cls == "Vessel")
+        assert sa == deep_signature(w2, v2), \
+            "two parses of one file must be deep-equal"
+        assert not deep_rows(sa, sa)
+        wxa = next(n for n in w.nodes.values() if n.cls == "Weather")
+        wxb = next(n for n in w2.nodes.values() if n.cls == "Weather")
+        assert deep_signature(w, wxa) == deep_signature(w2, wxb)
+        # NoSavedResults = the same vessel, inputs byte-identical, wrappers
+        # deleted -> exactly one diff row (Saved results); SaveStripCheck =
+        # our Temperature-edit save -> that input diff + the wrappers
+        rows = deep_rows(sa, deep_signature(wn, vn))
+        assert [r[0] for r in rows] == ["Saved results"], rows
+        ssc = os.path.join(d, "SaveStripCheck.PSU")
+        if os.path.exists(ssc):
+            wc = parse(ssc)
+            vc = next(n for n in wc.nodes.values() if n.cls == "Vessel")
+            rows = deep_rows(sa, deep_signature(wc, vc))
+            assert [r[0] for r in rows] == ["Discharge · Temperature",
+                                            "Saved results"], rows
+        print("  deep equality: two parses equal; NoSavedResults = wrapper-only"
+              " diff; SaveStripCheck = Temperature + wrappers; read_block seek"
+              " path byte-identical to the stream")
 
     print("\nself-check OK")
 

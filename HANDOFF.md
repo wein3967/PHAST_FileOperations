@@ -1,4 +1,4 @@
-# Handoff — everything PHAST-validated as of 2026-07-19 (edit layer, edit-staling, Clear Location, Global/Local Parameters transfer incl. granular + per-study targeting, local weathers; 2026-07-19: results State column + dependency commands, PHAST-validated); pipeline feature-complete
+# Handoff — everything PHAST-validated as of 2026-07-19 (edit layer, edit-staling, Clear Location, Global/Local Parameters transfer incl. granular + per-study targeting, local weathers; 2026-07-19: results State column + dependency commands, PHAST-validated; second batch: deep Model/Weather equality, staging-only); pipeline feature-complete
 
 Everything through **writer v1 is done and validated in PHAST** (2026-07-10):
 reader/inspector, cross-file compare, the material equality engine, New File
@@ -482,8 +482,10 @@ regression-locked in check_gui.
   staged rival the retrieval runs for the survivor) = copy_to_new +
   `App.retrieve_deps`; New File menu "Retrieve Dependencies" (menu index
   8, `_deps_ctx` via _resolve_models so a study row works) does retrieval
-  alone. `App._stage_dep_weather` = the **weather duel**: same name from
-  another ws + differing `weather_fields` → `_show_compare(pick=)` Keep
+  alone. `App._stage_weather` (generalized 2026-07-19 second batch from the
+  deps-only `_stage_dep_weather`; now EVERY weather staging path — direct,
+  bulk, study-targeted, deps) = the **weather duel**: same name from
+  another source + deep-signature difference → `_show_compare(pick=)` Keep
   staged / Use new (winner replaces via remove_staged+stage_node);
   identical content dedups silently. Note: retrieval can't DELETE excess
   local categories at the destination — an unfixable mismatch keeps the
@@ -507,6 +509,33 @@ regression-locked in check_gui.
   the App's status bar). `CellTip` gained an `extra` hook — per-row hover
   text shown even when the cell isn't truncated (the ◐ weather list,
   served on the State cell).
+- **Deep Model/Weather equality** (2026-07-19 second batch; the last
+  backlog item besides import-and-rename; staging-only, NO writer change —
+  full detail in README "Deep Model/Weather equality"):
+  `psu.deep_signature(ws, node)` = the whole on-disk subtree ({label:
+  (state, values)} over every stored attr, read via `read_block`), noise
+  excluded (ids, PS pointers, RunState/ChildIndex/Expanded, state-6
+  placeholder values); result wrappers compared **by name** as one
+  "Saved results" entry (payloads not compared). Everything else compares
+  at ANY state — real input sits at state 1 too (StreamGuid, PasqIndex,
+  segment Temperatures), and model-subtree state-1 values proved stable
+  across PHAST saves. `psu.deep_rows` = per-side diff rows. Wired into
+  every staging clash: `_stage_model` (quiet= gates the direct-copy info
+  boxes) dedups silently on equal content and passes the rows to
+  `_model_duel(rows=)` as extra red rows; `App._stage_weather` (replaced
+  `_stage_dep_weather`, generalized to every weather path incl. bulk +
+  study-targeted) does the same for weathers. Made instant by the parser
+  now recording a **byte offset per node** (`Node.off0`, `_iter_off` — BOM
+  + separator sniffed, non-ASCII lines re-encoded for surrogate exactness)
+  so `read_block` seeks instead of streaming (a "-XO " sanity guard falls
+  back to the streaming scan). Pinned: SavedResults vs NoSavedResults
+  differ ONLY in wrapper presence (inputs byte-identical — the sample's
+  change was reverted before saving); vs SaveStripCheck exactly
+  `Discharge · Temperature` + wrappers. check_gui: same-file re-copy
+  dedups without a duel; the SavedResults/SaveStripCheck clash duels with
+  the deep rows; an on-disk-modified weather copy duels, an identical one
+  dedups (deep equality reads the FILE, so a test rival must differ on
+  disk, not just in Node.attrs).
 
 ## Next session: backlog (no large milestone outstanding)
 
@@ -577,9 +606,10 @@ Project-branch order); **item counts are [n]**, square brackets, not (n) —
 parens read as PHAST naming (`_insert_view`, `Material [n]`, group
 headers, `_recount` — which now splits on " [").
 **import-and-rename** (fresh unique name + `guidHandle`; PHAST enforces
-unique material names), and Model/Weather deep equality. (The per-study
-weather shape is now pinned — `Sample_LocalWeathers.PSU` landed 2026-07-18:
-Weather nodes parented directly to the Project, no folder.) (Results transfer
+unique material names) is the one item left — **Model/Weather deep
+equality shipped 2026-07-19** (second batch; see that section). (The
+per-study weather shape is now pinned — `Sample_LocalWeathers.PSU` landed
+2026-07-18: Weather nodes parented directly to the Project, no folder.) (Results transfer
 is DONE — wrappers travel inside staged subtrees, PHAST-validated, stale
 ones stripped automatically.) Note: `closure()` still follows only PS pointers and undercounts
 materials — the GUI's old transfer-set preview built on it was **removed**
@@ -595,7 +625,12 @@ explicitly.
 
 - `parse()` → `Workspace` (`.nodes`, `.children`, `.stream_by_guid`, `.mw_by_component`).
 - `Node.attrs` / `.aflags` / `.arrays` = kept scalars / per-attr state code
-  (`6`=default, `7`=user-set, `1`=computed) / kept arrays (`moleAmount`, `Notes`).
+  (`6`=default, `7`=user-set, `1`=computed) / kept arrays (`moleAmount`, `Notes`);
+  `.off0` = byte offset of the block (`_iter_off`) → `read_block` seeks
+  instead of streaming (deep equality's speed; "-XO " guard falls back).
+- `deep_signature(ws, node)` / `deep_rows(sa, sb)` / `_block_attrs` +
+  `DEEP_SKIP_ATTRS` — deep Model/Weather equality over the full on-disk
+  subtree (wrappers by name as "Saved results"; see the 2026-07-19 section).
 - `outline()` → the curated GUI tree (`View` objects; `View.count` = the "[n]"
   item count — kept separate from `View.label`, which doubles as the compare key).
 - `components(ws, st)` — chemical names under a streamType.
@@ -685,8 +720,9 @@ explicitly.
   previews post-save state (`s["_res"]`), `_dest_weathers` = the
   destination weather cases, `strip_plan`/`_eff_sig`/`_local_sig`/
   `_donor_of` = the shared strip logic, `missing_deps` +
-  `App.copy_with_deps`/`retrieve_deps`/`_stage_dep_weather` = the
-  dependency commands incl. the weather duel.
+  `App.copy_with_deps`/`retrieve_deps`/`_stage_weather` = the
+  dependency commands incl. the weather duel (`_stage_weather` is also
+  every OTHER weather staging path — deep-equality dedup/duel throughout).
 - `result_wrappers(ws, model)` / `RESULT_WRAPPERS` — a model's saved-result
   wrapper children (Success/NoResult); `strip_results` leaves their subtrees
   behind (PHAST's own delete-on-change, pinned by the results sample pair).
