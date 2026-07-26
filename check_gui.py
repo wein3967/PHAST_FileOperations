@@ -36,7 +36,10 @@ comparison (hand-assembled local params keep results), Copy with
 dependencies / Retrieve Dependencies (missing-deps gating, weather-clash
 duel both ways), the Source ▼-from-segment-input rule, and the Copy Study
 clone fixes (clear_location flag, local param/weather nesting + attr
-subsets). Dialogs are monkeypatched; needs
+subsets), and the Results browser (the per-file checkbox: bottom placement,
+wrapper rows, raw attrs with resolved PS pointers + state codes, payload
+expansion, unchecking — plus "Copy Values" at attribute / node / wrapper /
+whole-node level and its clipboard round-trip). Dialogs are monkeypatched; needs
 the examples/Sample_*.PSU fixtures. (The extern-indexes-grafts weather-pointer
 fix is regression-tested in phast/psu.py's self-check.)"""
 import sys, os
@@ -1782,6 +1785,44 @@ assert nc.find_staged(sid_rm, "Flammable Parameters") is None \
 nc.tree.selection_set("Parameters"); nc.tree.focus("Parameters"); nc._remove()
 assert not [s for s in nc.staged if s["group"] == "Parameters"], \
     "group-row Remove clears all staged global param items"
+
+# --- the per-file "Results" checkbox: raw saved-results browser at the
+#     bottom of the tree (Sample_SavedResults has one run+saved vessel) ---
+app.load("examples/Sample_SavedResults.PSU")
+colR, tR = app.columns[-1], app.columns[-1].tree
+colR.show_results.set(True); colR.toggle_results()
+assert tR.get_children("")[-1] == "RESULTS", "Results node sits at the bottom"
+rmods = tR.get_children("RESULTS")
+assert len(rmods) == 1 and tR.item("RESULTS", "text") == "Results [1]"
+r_expand = lambda iid: (tR.focus(iid), colR._expand(None))
+r_expand(rmods[0])
+wraps = tR.get_children(rmods[0])
+assert len(wraps) == 8 and all(w.startswith("RS") for w in wraps), wraps
+r_expand(wraps[0])
+kids = tR.get_children(wraps[0])
+attrs = {tR.item(k, "text"): (tR.set(k, "cls"), tR.set(k, "state"))
+         for k in kids if ".a" in k}
+assert attrs["Weather"][0].startswith("→ ") and attrs["RunState"][0] == "5", attrs
+payload = [k for k in kids if ".a" not in k]      # the wrapper's result node
+assert payload, "wrapper expands to its payload node too"
+r_expand(payload[0])
+vals = {tR.item(k, "text"): tR.set(k, "cls") for k in tR.get_children(payload[0])}
+assert any(a.startswith("Avg") for a in vals), vals   # raw on-disk result values
+# right-click "Copy Values": full content from the FILE, not the truncated
+# cells — an attr row copies every array element, a node its whole subtree
+arow = [k for k in kids if ".a" in k and tR.item(k, "text") == "Info"][0]
+assert colR.copy_values(arow).splitlines()[0].startswith("Info\t")
+node_txt = colR.copy_values(payload[0])
+assert node_txt.splitlines()[0].startswith("Discharge Results\t[DischargeResults]")
+assert any(l.strip().startswith("AvgMassFlows") for l in node_txt.splitlines())
+assert len(colR.copy_values("RESULTS").splitlines()) \
+    >= len(colR.copy_values(wraps[0]).splitlines()) > len(node_txt.splitlines())
+all_txt = colR.copy_values("RESULTS")
+assert colR.clipboard_get().replace("\r\n", "\n") == all_txt, "lands on the clipboard"
+assert colR._is_res("RESULTS") and colR._is_res(wraps[0]) and colR._is_res(arow) \
+    and not colR._is_res("12"), "Copy Values is offered on Results rows only"
+colR.show_results.set(False); colR.toggle_results()
+assert not tR.exists("RESULTS"), "unchecking removes the Results node"
 
 # --- units change re-renders staged sections without error ---
 app.units_name.set(list(psu.UNIT_SYSTEMS)[-1]); app._on_units(None)

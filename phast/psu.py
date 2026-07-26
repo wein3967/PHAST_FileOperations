@@ -583,6 +583,9 @@ def _block_attrs(lines):
             i += 3 + cnt
 
 
+block_attrs = _block_attrs   # public: the GUI's raw Results browser
+
+
 def deep_signature(ws: "Workspace", node: "Node") -> dict:
     """{row label: (state code, stored value strings)} for everything a
     Vessel/Source/Weather subtree stores on disk — deep *equality*, where a

@@ -43,7 +43,12 @@ carrying their hidden references along.
 > **full on-disk subtree** (`psu.deep_signature`): identical content dedups
 > silently, a real difference opens the duel with one red row per deep
 > difference — see "Deep Model/Weather equality". Staging-only; no writer
-> change. Writer fixes (2026-07-11–12): staged
+> **2026-07-25: the Results browser** — a per-file **Results** checkbox adds
+> a raw saved-results inspector at the bottom of that column's tree
+> (wrappers → their on-disk attributes and subtrees), with right-click
+> **"Copy Values"** to the clipboard. Display-only; it also documents where
+> PHAST's **Commentary** text is stored (`DispersionResults.Comments`).
+> Writer fixes (2026-07-11–12): staged
 > weather pointers resolve regardless of copy order, and two donor-less
 > studies keep distinct node ids. See [`HANDOFF.md`](HANDOFF.md) for
 > remaining backlog (import-and-rename a material).
@@ -458,6 +463,26 @@ file: ~23k `Method`, ~5k `Property`, ~1.3k `component`).
       differ **only** in wrapper presence (the change was reverted before
       saving — inputs byte-identical), SavedResults vs SaveStripCheck in
       exactly `Discharge · Temperature` + the wrappers.
+- [x] **Results browser** (2026-07-25): each loaded file's header carries a
+      **Results** checkbox; checking it appends a **Results** node at the
+      bottom of that column's tree — one row per model that actually has
+      saved results (Type column = its study, `[n]` = wrapper count),
+      expanding to its `Success`/`NoResult` wrappers and then to their
+      **raw on-disk content**: every attribute as `read_block` reads it
+      (name, value, the state code in the State column; a `PS` pointer
+      resolves to `→ <target name> #<id>`), followed by the child nodes.
+      Deliberately uncurated and read-only — the point is to see how PHAST
+      stores results (`DischargeResults` `AvgMassFlows` etc.). Unchecking
+      removes the node; the curated tree above is untouched. Built against
+      `examples/Eli Lilly Peptide Exp R3.PSU` (8 of 43 models with results,
+      98 wrappers). Right-click any Results row → **"Copy Values"** puts its
+      full content on the clipboard as plain text (tab-separated
+      `name / value / [state n]`, indented by depth): an attribute row copies
+      **every** array element one per line — how the **Commentary**
+      (`DispersionResults.Comments`, an SA array of 30–80 lines) comes out
+      readable — a node row copies its attributes and whole subtree, a
+      wrapper/model/the Results node itself everything beneath. Read from the
+      file, so nothing is truncated the way the cells are.
 - [ ] **Import-and-rename** a material (fresh unique name + `guidHandle`;
       PHAST enforces unique material names) — see [`HANDOFF.md`](HANDOFF.md).
       (Merging into an existing file is achievable today: load both files,
@@ -764,6 +789,7 @@ self-check asserts against them when present:
 | `Sample_Location` | a model's map position = `Geometry.Xcoords`/`Ycoords` (East/North, single-element arrays; vessel 'VesselLocation' 150/250 ft vs 'VesselNoLocation' 0/0). Clearing a location zeroes both (arrays stay) |
 | `Sample_EmptyStudyGlobalParamChange` | a global parameter change = the attr flips state 6→7 on its `*RefData` category node (`GeneralRefData.MaxReleaseDuration` → 600 s). State-6 stored values are **placeholders (0), not the real defaults** |
 | `Sample_EmptyStudyAddLocalParam` | adding a study-local parameter = a copy of the category node inserted under the study's `Local Parameters` set (`FlammableMassRefData` with `LFLFracToFinish` 0.4 at state 7, everything else state 6). Empty `Local Parameters` = no local overrides |
+| `Eli Lilly Peptide Exp R3` (not a `Sample_*`, no asserts) | a real 10 MB workspace with results kept: 43 Vessels, 8 with saved results, 98 `Success` wrappers. The file behind the **Results browser**; pins where the **Commentary** text lives (`DispersionResults.Comments`, `SA`, state 0) vs the wrapper run log (`Success.Info`) |
 | `Sample_LocalWeathers` | a study-local weather = a `Weather` node parented **directly to the Project** (no folder wrapper); two studies with 'New Weather' / 'New Weather 2', global folder unaffected |
 | `Sample_PressureAndTemperatureOptions` | also pins `Discharge.VesselCode`: `0` = Atmospheric (Ambient), `2` = Saturated Liquid (State reports Liquid regardless of the stored PhaseCode) |
 | `Sample_EmptyStudy` | a fresh PHAST file: empty study = `Project` + `Local Parameters` only; **zero** streamTypes/registry components (a material-less file is legitimate); 3 default weathers. Writer self-check grafts a full study + materials into it cross-file |
@@ -848,6 +874,15 @@ pointers to the **Weather**, **ParameterSet** and **MaterialSet** it was
 computed under, plus `Info`/`Warnings` text, and its **name embeds the
 weather name** (`"Jet Fire Summer Day Results"`). `result_wrappers(ws, model)`
 lists them; `wrapper_weather(ws, wrapper)` returns its weather name.
+
+**Where the text lives** (2026-07-25, from `Eli Lilly Peptide Exp R3.PSU`):
+PHAST's **Commentary** tab is `DispersionResults` · **`Comments`** — an `SA`
+array, one line per commentary entry (30–80 lines: "Unified Dispersion Model
+in use.", rainout distances, segment durations), at state `0`. Only
+`DispersionResults` nodes carry it. Don't confuse it with the wrapper's own
+`Info` (`Success` · `SA Info`), which is the one-line run log ("Running model
+Pipe/Orifice…") present on every wrapper. Both are visible — and copyable —
+through the **Results browser** (the per-column "Results" checkbox, above).
 
 **Renaming a weather carries through to its results.** The wrapper's
 `Weather` PS pointer already follows a renamed weather node automatically,

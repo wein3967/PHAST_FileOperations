@@ -600,6 +600,25 @@ class TreeColumn(ttk.Frame):
                 self.tree.insert(parent, "end", iid=f"{parent}.{j}", text=fld.label,
                                  values=(fld.value,), tags=(fld.state,) if fld.state else ())
 
+    # --- raw Results browser (FileColumn's "Results" checkbox) ---
+    def _raw_value(self, typ: str, vals: tuple) -> str:
+        """One on-disk attribute value, shown as stored (this view exists to
+        inspect the file, not to interpret it); a PS pointer resolves to its
+        target so a wrapper's Weather/ParameterSet links are readable."""
+        if typ == "PS":
+            t = self.ws.nodes.get(int(vals[0])) if vals[0].isdigit() else None
+            return f"→ {t.name or t.cls} #{vals[0]}" if t else f"→ #{vals[0]}"
+        if len(vals) > 3:
+            return f"[{len(vals)}] " + ", ".join(vals[:3]) + ", …"
+        return ", ".join(vals)
+
+    def _insert_raw(self, parent: str, node) -> str:
+        iid = self._mk(f"RS{node.id}")
+        self.tree.insert(parent, "end", iid=iid, text=node.name or node.cls,
+                         values=(node.cls,))
+        self.tree.insert(iid, "end", iid=iid + ".__", text="…")  # attrs always exist
+        return iid
+
     def _after_sections(self):
         """Hook: section/segment rows were just created for the current
         namespace; NewFileColumn re-applies its modified markers."""
@@ -642,6 +661,25 @@ class TreeColumn(ttk.Frame):
             for k, r in enumerate(comps):
                 vals = ("", r[1], r[2]) if len(r) == 3 else (r[1],)
                 self.tree.insert(iid, "end", iid=f"{iid}.{k}", text=r[0], values=vals)
+            return
+        # Results browser: RM<model id> = its result wrappers; RS<node id> =
+        # that node exactly as stored (attributes via read_block, then its
+        # child nodes). Deliberately uncurated — the point is to see the
+        # on-disk shape of saved results.
+        if body[:2] == "RM" and body[2:].isdigit():
+            for w in psu.result_wrappers(self.ws, self.ws.nodes[int(body[2:])]):
+                self._insert_raw(iid, w)
+            return
+        if body[:2] == "RS" and body[2:].isdigit():
+            node = self.ws.nodes[int(body[2:])]
+            for j, (typ, attr, state, vals) in enumerate(
+                    psu.block_attrs(psu.read_block(self.ws.path, node))):
+                aid = f"{iid}.a{j}"
+                self.tree.insert(iid, "end", iid=aid, text=attr,
+                                 values=(self._raw_value(typ, vals),))
+                self.tree.set(aid, "state", state)   # the on-disk state code
+            for cid in self.ws.child_ids(node.id):
+                self._insert_raw(iid, self.ws.nodes[cid])
             return
         # A discharge segment row under a Source's Discharge section.
         if body[:2] == "SG":
@@ -823,12 +861,18 @@ class FileColumn(TreeColumn):
                        command=lambda: on_move(self, +1)).pack(side="right")
             ttk.Button(hdr, text="◀", width=2,
                        command=lambda: on_move(self, -1)).pack(side="right")
+        self.show_results = tk.BooleanVar(value=False)
+        ttk.Checkbutton(hdr, text="Results", variable=self.show_results,
+                        command=self.toggle_results).pack(side="right")
         self._build_tree()
         if on_compare or on_copy:   # right-click a row -> context menu
             self._cmp_key = None
             self._copy_iids = ()
             self._deps_iids = ()
+            self._res_iid = None
             self._menu = tk.Menu(self, tearoff=0)
+            self._menu.add_command(label="Copy Values",
+                                   command=lambda: self.copy_values(self._res_iid))
             if on_compare:
                 self._menu.add_command(label="Compare across files",
                                        command=lambda: on_compare(self._cmp_key))
@@ -847,6 +891,83 @@ class FileColumn(TreeColumn):
 
         for v in psu.outline(ws):
             self._insert_view("", v)
+
+    def toggle_results(self):
+        """The "Results" checkbox: append (or drop) a **Results** node at the
+        bottom of the tree — one row per model that actually has saved
+        results, expanding to its wrappers and then their raw on-disk
+        content. Read-only inspection; the curated tree above is unaffected."""
+        if self.tree.exists("RESULTS"):
+            self.tree.delete("RESULTS")
+        if not self.show_results.get():
+            return
+        models = sorted(((n, psu.result_wrappers(self.ws, n))
+                         for n in self.ws.nodes.values()
+                         if n.cls in ("Vessel", "Source")),
+                        key=lambda t: (t[0].name or "").lower())
+        models = [(n, w) for n, w in models if w]
+        self.tree.insert("", "end", iid="RESULTS", values=("saved results",),
+                         text=f"Results [{len(models)}]")
+        for n, w in models:
+            iid = f"RM{n.id}"
+            self.tree.insert("RESULTS", "end", iid=iid,
+                             text=f"{n.name} [{len(w)}]",
+                             values=(psu.study_of(self.ws, n) or n.cls,))
+            self.tree.insert(iid, "end", iid=iid + ".__", text="…")
+
+    # --- Results browser: right-click "Copy Values" ---
+    @staticmethod
+    def _is_res(iid: str) -> bool:
+        head = iid.partition(".a")[0]
+        return iid == "RESULTS" or (head[:2] in ("RM", "RS") and head[2:].isdigit())
+
+    def _dump_attr(self, typ, attr, state, vals, depth=0) -> list[str]:
+        pad = "  " * depth
+        if typ == "PS" or len(vals) == 1:
+            v = self._raw_value(typ, vals) if typ == "PS" else vals[0]
+            return [f"{pad}{attr}\t{v}\t[state {state}]"]
+        # a multi-element array gets one line per element — that is how a
+        # Commentary (DispersionResults.Comments) copies out readably
+        return [f"{pad}{attr}\t[{len(vals)} values]\t[state {state}]"] \
+            + [f"{pad}  {v}" for v in vals]
+
+    def _dump_node(self, node, depth=0) -> list[str]:
+        out = ["  " * depth + f"{node.name or node.cls}\t[{node.cls}]"]
+        for ent in psu.block_attrs(psu.read_block(self.ws.path, node)):
+            out += self._dump_attr(*ent, depth=depth + 1)
+        for cid in self.ws.child_ids(node.id):
+            out += self._dump_node(self.ws.nodes[cid], depth + 1)
+        return out
+
+    def _results_lines(self, iid: str) -> list[str]:
+        """Everything a Results-browser row holds, read from the FILE (not the
+        tree), so arrays come out complete rather than truncated."""
+        if iid == "RESULTS":
+            return [l for m in self.tree.get_children(iid)
+                    for l in self._results_lines(m)]
+        head, _, a = iid.partition(".a")
+        if head[:2] == "RM" and head[2:].isdigit():   # a model: its wrappers
+            n = self.ws.nodes[int(head[2:])]
+            return [f"{n.name}\t[{n.cls}]"] + [
+                l for w in psu.result_wrappers(self.ws, n)
+                for l in self._dump_node(w, 1)]
+        if head[:2] == "RS" and head[2:].isdigit():
+            node = self.ws.nodes[int(head[2:])]
+            if not a.isdigit():                       # a node: attrs + subtree
+                return self._dump_node(node)
+            ents = list(psu.block_attrs(psu.read_block(self.ws.path, node)))
+            return self._dump_attr(*ents[int(a)]) if int(a) < len(ents) else []
+        return []
+
+    def copy_values(self, iid: str | None) -> str | None:
+        """Put a Results row's full content on the clipboard as plain text."""
+        lines = self._results_lines(iid) if iid else []
+        if not lines:
+            return None
+        text = "\n".join(lines)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        return text
 
     def compare_key(self, iid):
         """('material', name) / ('model', (name, study)) / ('weather', name) if
@@ -909,14 +1030,16 @@ class FileColumn(TreeColumn):
             i for i in self._copy_iids if i.isdigit()
             and self.ws.nodes[int(i)].cls in ("Vessel", "Source")
             and psu.result_wrappers(self.ws, self.ws.nodes[int(i)]))
-        if self._cmp_key is None and not self._copy_iids:
+        self._res_iid = iid if self._is_res(iid) else None
+        if self._cmp_key is None and not self._copy_iids and self._res_iid is None:
             return
         if iid not in self.tree.selection():   # keep a multi-selection intact
             self.tree.selection_set(iid)
             self.tree.focus(iid)
         for label, ok in (("Compare across files", self._cmp_key is not None),
                           ("Copy to new file", bool(self._copy_iids)),
-                          ("Copy with dependencies", bool(self._deps_iids))):
+                          ("Copy with dependencies", bool(self._deps_iids)),
+                          ("Copy Values", self._res_iid is not None)):
             try:
                 self._menu.entryconfig(label, state="normal" if ok else "disabled")
             except tk.TclError:

@@ -1,3 +1,9 @@
+**Latest (2026-07-25): the Results browser** — a per-file "Results" checkbox
+adds a raw saved-results inspector at the bottom of that column's tree, with
+right-click "Copy Values". Display-only, no writer change. See the
+2026-07-25 section below; it also records where PHAST's **Commentary** text
+lives (`DispersionResults.Comments`).
+
 # Handoff — everything PHAST-validated as of 2026-07-19 (edit layer, edit-staling, Clear Location, Global/Local Parameters transfer incl. granular + per-study targeting, local weathers; 2026-07-19: results State column + dependency commands, PHAST-validated; second batch: deep Model/Weather equality, staging-only); pipeline feature-complete
 
 Everything through **writer v1 is done and validated in PHAST** (2026-07-10):
@@ -537,6 +543,55 @@ regression-locked in check_gui.
   dedups (deep equality reads the FILE, so a test rival must differ on
   disk, not just in Node.attrs).
 
+## 2026-07-25: Results browser (raw saved-results inspector; display-only)
+
+New example file `examples/Eli Lilly Peptide Exp R3.PSU` (10 MB, 2495 nodes,
+43 Vessels, 8 of them with results, 98 `Success` wrappers) — the file the
+user supplied to review **how results are stored**. Small enough to iterate
+on, unlike the MPC pair.
+
+- **Per-file "Results" checkbox** (`FileColumn.toggle_results`, header, left
+  of ◀▶✕): appends a **Results** node at the BOTTOM of that column's tree,
+  one row per model that actually has wrappers (`text` = `<name> [n
+  wrappers]`, Type column = its study), expanding to its `Success`/`NoResult`
+  wrappers and then to their **raw on-disk content**. Unchecking deletes the
+  node (`iid "RESULTS"`); the curated tree above is untouched, and the big
+  files pay nothing unless checked.
+- **Raw rows** (`TreeColumn._insert_raw` / `_raw_value`, iids `RM<model id>`
+  and `RS<node id>`, attr rows `RS<id>.a<j>`; two branches at the top of
+  `_expand`): a node expands to **its attributes as `read_block` reads
+  them** — name in #0, value in Type, **the on-disk state code in the State
+  column** — followed by its child nodes (always expandable: every node has
+  attrs). `PS` pointers render `→ <target name> #<id>`; arrays over 3
+  elements collapse to `[n] a, b, c, …` in the cell. Deliberately
+  uncurated — the point is the storage shape, not an interpretation.
+  `psu.block_attrs` is the new public alias of `_block_attrs` (the only
+  psu.py change; no writer change, nothing staged, nothing editable).
+- **Right-click "Copy Values"** (`FileColumn.copy_values` / `_results_lines`
+  / `_dump_node` / `_dump_attr` / `_is_res`; first entry in the existing
+  `_menu`, enabled only on Results rows via `_popup`'s `_res_iid`): puts the
+  row's full content on the clipboard as plain text, `name ⇥ value ⇥
+  [state n]`, indented by depth. Read from the FILE, not the tree, so
+  **nothing is truncated the way the cells are** — an attribute row copies
+  every array element one per line (this is how a Commentary comes out
+  readable), a node row its attrs + whole subtree, and wrapper / model /
+  `RESULTS` everything beneath (≈16k / 21k / 188k lines on the Eli Lilly
+  file).
+- **Structural learning — where the text lives**: PHAST's **Commentary** tab
+  is `DispersionResults` · **`Comments`**, an `SA` array at state `0`, one
+  line per entry (30–83 lines each; only `DispersionResults` nodes carry
+  it). The wrapper's own `Success` · `SA Info` is a different thing — the
+  one-line run log ("Running model Pipe/Orifice…"), on every wrapper. Also
+  seen on the payload side: `DischargeResults` stores every `Avg*` array
+  plus `FluidTemperature`/`FluidPressure`/`Inventory` at state 1, and a
+  `DispersionResults` carries ~100-element profile arrays
+  (`CentrelineDistance` etc.).
+- Coverage: check_gui exercises the checkbox (bottom placement, model/wrapper
+  counts on `Sample_SavedResults`, attr rows incl. the resolved PS pointer
+  and state code, payload expansion, unchecking) and Copy Values at every
+  level (attr / node / wrapper / all, the clipboard round-trip, the
+  `_is_res` enable gate). psu self-check unchanged and green.
+
 ## Next session: backlog (no large milestone outstanding)
 
 The transfer/edit/results pipeline is feature-complete. **Merging files is
@@ -723,6 +778,13 @@ explicitly.
   `App.copy_with_deps`/`retrieve_deps`/`_stage_weather` = the
   dependency commands incl. the weather duel (`_stage_weather` is also
   every OTHER weather staging path — deep-equality dedup/duel throughout).
+- **Results browser (2026-07-25, gui.py only + `psu.block_attrs`)**:
+  `FileColumn.toggle_results` (the "Results" checkbox → the bottom `RESULTS`
+  node) / `copy_values` + `_results_lines`/`_dump_node`/`_dump_attr`/`_is_res`
+  (right-click "Copy Values" → clipboard text) and, on `TreeColumn`,
+  `_insert_raw`/`_raw_value` + the `RM`/`RS` branches in `_expand` (raw
+  attrs via `read_block` + child nodes). Commentary =
+  `DispersionResults.Comments`; `Success.Info` = the run log.
 - `result_wrappers(ws, model)` / `RESULT_WRAPPERS` — a model's saved-result
   wrapper children (Success/NoResult); `strip_results` leaves their subtrees
   behind (PHAST's own delete-on-change, pinned by the results sample pair).
